@@ -554,8 +554,8 @@ class BarcoDevice:
             Tuple of (min_power, max_power)
 
         """
-        min_power = await self.get_property("illumination.sources.laser.power.min")
-        max_power = await self.get_property("illumination.sources.laser.power.max")
+        min_power = await self.get_property("illumination.sources.laser.minpower")
+        max_power = await self.get_property("illumination.sources.laser.maxpower")
         return (float(min_power), float(max_power))
 
     async def get_brightness(self) -> float:
