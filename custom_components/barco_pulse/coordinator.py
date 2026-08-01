@@ -111,8 +111,8 @@ class BarcoDataUpdateCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         self, results: dict[str, Any], data: dict[str, Any]
     ) -> None:
         """Parse laser power constraints from results into data dict."""
-        laser_min = results.get("illumination.sources.laser.power.min")
-        laser_max = results.get("illumination.sources.laser.power.max")
+        laser_min = results.get("illumination.sources.laser.minpower")
+        laser_max = results.get("illumination.sources.laser.maxpower")
 
         if laser_min is not None and laser_max is not None:
             try:
@@ -136,8 +136,8 @@ class BarcoDataUpdateCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         # Build list of properties to fetch in batch - include laser constraints
         property_names = [
             "illumination.sources.laser.power",
-            "illumination.sources.laser.power.min",
-            "illumination.sources.laser.power.max",
+            "illumination.sources.laser.minpower",
+            "illumination.sources.laser.maxpower",
             "image.window.main.source",
             "image.brightness",
             "image.contrast",
