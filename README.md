@@ -66,10 +66,24 @@ standby → ready → conditioning → on      (target runs one step ahead)
 ```
 
 That makes a power-on or a shutdown visible as soon as it is ordered rather
-than once the state catches up. Where the target says nothing useful, the
-previous state is used, and failing that the phase reports `cooling` — the safe
-reading, since the alternative would declare a projector ready that is still on
-its way down.
+than once the state catches up.
+
+The target does not describe every moment, though. It moves only when the next
+step is imminent, which on a measured cooldown meant:
+
+| Situation | `state` | `targetstate` |
+|---|---|---|
+| Warming, about to reach `on` | `ready` | `conditioning` (within ~40 ms) |
+| Cooling, 300 s from standby | `ready` | `ready` |
+| Cooling, last ~13 s | `ready` | `standby` |
+
+So a target that has moved on means warming; one that has not means the
+transition is mid-step. There the previous state decides, and failing that the
+phase reports `cooling`. That default is doing real work rather than breaking a
+tie: during the 300-second cooling window nothing in the projector's own state
+distinguishes it from a projector idling at `ready`, so it is the only thing
+keeping a Home Assistant restart in that window from claiming the projector is
+ready to use.
 
 `sensor.<name>_phase_remaining` counts down the current transition in seconds.
 The cooling `ready` leg uses the projector's own

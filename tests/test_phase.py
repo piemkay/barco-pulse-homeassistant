@@ -191,3 +191,64 @@ def test_eco_to_standby_is_not_a_warm_up():
     """Moving between two off states must not read as warming."""
     assert resolve_phase("eco", "standby") is Phase.WARMING
     assert resolve_phase("standby", "eco") is Phase.COOLING
+
+
+def test_cooling_ready_window_reports_no_target_movement():
+    """
+    The observed cooling window, which the target does NOT disambiguate.
+
+    Measured on a real cooldown: the projector sat in `ready` with a target of
+    `ready` for 300s, and only switched the target to `standby` 13s before
+    actually dropping. So for almost the whole window the target says nothing,
+    and the phase has to come from history or from the safe default.
+    """
+    # Mid-window, with history: the predecessor settles it.
+    assert (
+        resolve_phase("ready", "ready", previous_state=PowerState.DECONDITIONING)
+        is Phase.COOLING
+    )
+    # Mid-window after a restart, with no history at all: the safe default is
+    # what keeps this correct - not the target state.
+    assert resolve_phase("ready", "ready") is Phase.COOLING
+    # The last few seconds, once the target finally moves.
+    assert resolve_phase("ready", "standby") is Phase.COOLING
+
+
+def test_warming_and_cooling_ready_are_distinguishable_by_target():
+    """
+    The asymmetry that makes `ready` resolvable at all.
+
+    Warming `ready` carries a target of `conditioning` almost immediately
+    (observed within 40ms), while cooling `ready` keeps a target of `ready`.
+    So a target that has moved means warming, and one that has not means
+    cooling - which is also the safe default.
+    """
+    assert resolve_phase("ready", "conditioning") is Phase.WARMING
+    assert resolve_phase("ready", "ready") is Phase.COOLING
+
+
+def test_full_observed_cooldown_sequence():
+    """Walk the cooldown exactly as the projector performed it."""
+    previous = None
+    phases = []
+    for state, target in [
+        ("on", "on"),
+        ("on", "deconditioning"),
+        ("deconditioning", "deconditioning"),
+        ("deconditioning", "ready"),
+        ("ready", "ready"),
+        ("ready", "standby"),
+        ("standby", "standby"),
+    ]:
+        phases.append(resolve_phase(state, target, previous_state=previous))
+        previous = as_power_state(state)
+
+    assert phases == [
+        Phase.ON,
+        Phase.COOLING,  # visible before the state moves
+        Phase.COOLING,
+        Phase.COOLING,
+        Phase.COOLING,  # 300s window the target does not describe
+        Phase.COOLING,
+        Phase.OFF,
+    ]

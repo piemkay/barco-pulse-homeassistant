@@ -196,7 +196,15 @@ SUBSCRIBED_PROPERTIES: tuple[str, ...] = (
 # which were taken from Home Assistant's state history - where a 30s standby
 # poll interval hides most of the standby leg. One sample is thin evidence, so
 # these are estimates for a progress indicator, not guarantees.
+# Kept at the field-notes value rather than the 144s seen in one instrumented
+# cooldown: that run had only been on for a few minutes, and this leg
+# plausibly scales with how long the projector has been running. The longer
+# figure is the safer estimate.
 DECONDITIONING_SECONDS = 180.0  # deconditioning -> ready
+
+# Only used on firmware that does not report system.ready.timeout.duration.
+# The measured projector reports 300 and held `ready` for exactly 300s; the
+# extra margin here covers the observation being end-to-end wall clock.
 COOLING_READY_SECONDS = 312.0  # ready (cooling) -> standby, if no live countdown
 WARMUP_FROM_OFF_SECONDS = 62.0  # standby -> on, whole sequence
 WARMUP_FROM_READY_SECONDS = 11.0  # ready (warming) -> on

@@ -105,23 +105,34 @@ def resolve_phase(
     cannot tell those apart. Worse, the projector lingers in ``standby`` for
     the best part of a minute after a power-on before the state moves at all.
 
-    ``system.targetstate`` resolves both. It reports the next step rather than
-    the final destination, so comparing its position against the current
-    state's gives the direction of travel:
+    ``system.targetstate`` names the next step rather than the final
+    destination, so comparing its position against the current state's gives
+    the direction of travel:
 
         standby -> ready -> conditioning -> on   (target one step ahead)
 
+    It does not describe every moment, though. Measured on a real cooldown,
+    the target only moves when the next step is imminent:
+
+        warming `ready`:  target is `conditioning` within ~40ms
+        cooling `ready`:  target stays `ready` for 300s, then `standby` for
+                          the last ~13s
+
+    So a target that has moved on means warming; a target that has not moved
+    means the transition is still mid-step, and something else has to decide.
     Signals are consulted in order of how much they can be trusted:
 
-    1. Direction of travel from ``system.targetstate``. Still correct when the
-       integration has only just started, which history cannot be.
-    2. The previous raw state, for firmware that does not report a useful
-       target.
+    1. Direction of travel from ``system.targetstate``.
+    2. The previous raw state, which covers the long cooling `ready` window
+       and firmware that reports no useful target.
     3. The phase last resolved, so a projector parked in ``ready`` does not
        flip-flop.
 
-    With nothing to go on, ``cooling`` is returned: assuming ``warming`` would
-    declare a projector ready that may be minutes away from standby.
+    With nothing to go on, ``cooling`` is returned. That is not just a
+    tie-break: it is what keeps a restart during the 300s cooling window
+    correct, since nothing else in the projector's state distinguishes it from
+    a projector sitting idle at ``ready``. Assuming ``warming`` would declare a
+    projector ready that is minutes away from standby.
 
     Args:
         state: Raw ``system.state`` value
