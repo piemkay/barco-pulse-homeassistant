@@ -25,7 +25,6 @@ from .const import (
     CONDITIONING_SECONDS,
     COOLING_PREDECESSORS,
     COOLING_READY_SECONDS,
-    COOLING_TARGET_STATES,
     CORE_SUBSCRIBED_PROPERTIES,
     DECONDITIONING_SECONDS,
     DEFAULT_POLLING_INTERVAL,
@@ -34,13 +33,18 @@ from .const import (
     POLLING_INTERVALS,
     POWER_CYCLE_STATES,
     PRESET_ASSIGNMENT_TUPLE_SIZE,
+    PROP_LASER_MAX_POWER,
+    PROP_LASER_MIN_POWER,
+    PROP_LASER_POWER,
     PUSH_POLLING_INTERVAL,
+    STANDBY_STATES,
+    STATE_ORDER,
     STORAGE_KEY_TEMPLATE,
     STORAGE_VERSION,
     TRANSITIONAL_PHASES,
     WARMING_PREDECESSORS,
-    WARMING_TARGET_STATES,
-    WARMUP_SECONDS,
+    WARMUP_FROM_OFF_SECONDS,
+    WARMUP_FROM_READY_SECONDS,
     Phase,
     PowerState,
 )
@@ -96,18 +100,25 @@ def resolve_phase(
     """
     Collapse a raw power state into an unambiguous lifecycle phase.
 
-    ``ready`` is reported both on the way up (a few seconds before ``on``) and
-    on the way down (several minutes before ``standby``), and the raw state
-    alone cannot tell those apart. Three signals are consulted, in order of how
-    much they can be trusted:
+    ``ready`` is reported both on the way up (seconds before ``on``) and on the
+    way down (several minutes before ``standby``), and the raw state alone
+    cannot tell those apart. Worse, the projector lingers in ``standby`` for
+    the best part of a minute after a power-on before the state moves at all.
 
-    1. ``system.targetstate`` - where the projector says it is heading. This is
-       authoritative and, unlike history, is still correct when the integration
-       has just started in the middle of a transition.
+    ``system.targetstate`` resolves both. It reports the next step rather than
+    the final destination, so comparing its position against the current
+    state's gives the direction of travel:
+
+        standby -> ready -> conditioning -> on   (target one step ahead)
+
+    Signals are consulted in order of how much they can be trusted:
+
+    1. Direction of travel from ``system.targetstate``. Still correct when the
+       integration has only just started, which history cannot be.
     2. The previous raw state, for firmware that does not report a useful
-       target state.
-    3. The phase we last resolved, so that a projector parked in ``ready``
-       does not flip-flop.
+       target.
+    3. The phase last resolved, so a projector parked in ``ready`` does not
+       flip-flop.
 
     With nothing to go on, ``cooling`` is returned: assuming ``warming`` would
     declare a projector ready that may be minutes away from standby.
@@ -128,25 +139,51 @@ def resolve_phase(
         _LOGGER.warning("Unknown projector state %r, reporting error phase", state)
         return Phase.ERROR
 
-    if power_state is not PowerState.READY:
+    # These say what they mean on their own, whatever the target reports.
+    if power_state in (PowerState.CONDITIONING, PowerState.DECONDITIONING):
         return PHASE_BY_STATE[power_state]
+    if power_state is PowerState.ERROR:
+        return Phase.ERROR
 
-    return _resolve_ready_phase(target_state, previous_state, previous_phase)
+    direction = _direction_of_travel(power_state, as_power_state(target_state))
+    if direction is not None:
+        return direction
+
+    if power_state is PowerState.READY:
+        return _resolve_ready_phase(previous_state, previous_phase)
+
+    return PHASE_BY_STATE[power_state]
+
+
+def _direction_of_travel(state: PowerState, target: PowerState | None) -> Phase | None:
+    """
+    Read the phase out of where the projector says it is heading next.
+
+    Returns None when the target says nothing useful - it matches the current
+    state, is missing, or is a state with no position on the axis.
+    """
+    if target is None or target is state:
+        return None
+
+    # Transitional targets are directional by definition.
+    if target is PowerState.CONDITIONING:
+        return Phase.WARMING
+    if target is PowerState.DECONDITIONING:
+        return Phase.COOLING
+
+    here = STATE_ORDER.get(state)
+    there = STATE_ORDER.get(target)
+    if here is None or there is None or here == there:
+        return None
+
+    return Phase.WARMING if there > here else Phase.COOLING
 
 
 def _resolve_ready_phase(
-    target_state: Any,
     previous_state: PowerState | None,
     previous_phase: Phase | None,
 ) -> Phase:
-    """Decide which direction a ``ready`` reading is heading in."""
-    target = as_power_state(target_state)
-    if target is not None and target is not PowerState.READY:
-        if target in WARMING_TARGET_STATES:
-            return Phase.WARMING
-        if target in COOLING_TARGET_STATES:
-            return Phase.COOLING
-
+    """Disambiguate ``ready`` when the target state gives nothing away."""
     if previous_state is not None and previous_state is not PowerState.READY:
         if previous_state in WARMING_PREDECESSORS:
             return Phase.WARMING
@@ -538,16 +575,20 @@ class BarcoDataUpdateCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         if phase is Phase.COOLING:
             return self._cooling_remaining(state, data, now)
 
-        # Warming. The projector exposes no countdown for this leg, and it is
-        # short enough (single-digit seconds via ready, ~12 s via
-        # conditioning) that a measured constant is good enough.
+        # Warming. The projector exposes no countdown for this leg, so each
+        # step gets its measured duration. Timed from the state entry rather
+        # than the phase entry, since the phase spans the whole sequence.
         if state is PowerState.CONDITIONING:
             total = CONDITIONING_SECONDS
         elif state is PowerState.READY:
-            total = WARMUP_SECONDS
+            total = WARMUP_FROM_READY_SECONDS
+        elif state in STANDBY_STATES:
+            # Told to start but not yet moving - close to a minute on the
+            # observed hardware, and the leg a consumer waits on longest.
+            total = WARMUP_FROM_OFF_SECONDS
         else:
             return None
-        return max(0, round(total - (now - self._phase_entered)))
+        return max(0, round(total - (now - self._state_entered)))
 
     def _cooling_remaining(
         self, state: PowerState | None, data: dict[str, Any], now: float
@@ -641,7 +682,7 @@ class BarcoDataUpdateCoordinator(DataUpdateCoordinator[dict[str, Any]]):
     ) -> None:
         """Parse float properties from results into data dict."""
         property_mappings = [
-            ("laser_power", "illumination.sources.laser.power"),
+            ("laser_power", PROP_LASER_POWER),
             ("brightness", "image.brightness"),
             ("contrast", "image.contrast"),
             ("saturation", "image.saturation"),
@@ -660,8 +701,8 @@ class BarcoDataUpdateCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         self, results: dict[str, Any], data: dict[str, Any]
     ) -> None:
         """Parse laser power constraints from results into data dict."""
-        laser_min = results.get("illumination.sources.laser.power.min")
-        laser_max = results.get("illumination.sources.laser.power.max")
+        laser_min = results.get(PROP_LASER_MIN_POWER)
+        laser_max = results.get(PROP_LASER_MAX_POWER)
 
         if laser_min is not None and laser_max is not None:
             try:
@@ -684,9 +725,9 @@ class BarcoDataUpdateCoordinator(DataUpdateCoordinator[dict[str, Any]]):
 
         # Build list of properties to fetch in batch - include laser constraints
         property_names = [
-            "illumination.sources.laser.power",
-            "illumination.sources.laser.power.min",
-            "illumination.sources.laser.power.max",
+            PROP_LASER_POWER,
+            PROP_LASER_MIN_POWER,
+            PROP_LASER_MAX_POWER,
             "image.window.main.source",
             "image.brightness",
             "image.contrast",
@@ -1042,13 +1083,21 @@ def _signal_detected(value: Any) -> bool:
     """
     Decide whether a ``detectedsignal`` descriptor means "signal present".
 
-    The API reference does not document the descriptor's shape, so this treats
-    any non-empty value as a signal. The raw values are logged at debug level.
+    The descriptor is a fully populated object whether or not anything is
+    connected - with no signal it is all zeroes and empty strings rather than
+    empty or absent. Treating "non-empty" as a signal would therefore report a
+    lock permanently. The ``active`` flag is the field that actually answers
+    the question; resolution and pixel rate are used only as a fallback for
+    firmware that omits it.
     """
-    if value is None or value is False:
-        return False
-    if isinstance(value, str):
-        return value.strip().lower() not in ("", "none", "no signal")
-    if isinstance(value, (dict, list, tuple, set)):
-        return bool(value)
-    return bool(value)
+    if not isinstance(value, dict):
+        # Nothing documented returns a non-object here; be conservative.
+        return bool(value) and value is not True
+
+    if "active" in value:
+        return bool(value["active"])
+
+    return bool(
+        value.get("pixel_rate")
+        or (value.get("horizontal_resolution") and value.get("vertical_resolution"))
+    )

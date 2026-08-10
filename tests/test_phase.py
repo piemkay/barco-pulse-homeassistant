@@ -143,3 +143,51 @@ def test_cooldown_sequence():
 def test_as_power_state(value, expected):
     """Raw state strings are normalised case-insensitively."""
     assert as_power_state(value) is expected
+
+
+# ----------------------------------------------------------------------
+# Behaviours observed on a real HDR CS (firmware 2.3.19)
+# ----------------------------------------------------------------------
+
+
+def test_power_on_is_visible_before_the_state_moves():
+    """
+    A projector told to start reads as warming, not off.
+
+    Observed: `system.targetstate` went to `ready` within 8s of the power-on,
+    but `system.state` stayed `standby` for another ~50s. Reporting `off` for
+    that minute is exactly the dead time the phase sensor exists to remove.
+    """
+    assert resolve_phase("standby", "ready") is Phase.WARMING
+
+
+def test_target_state_is_a_next_step_not_a_destination():
+    """
+    Walk the observed power-on sequence.
+
+    The target runs one step ahead of the state rather than naming the final
+    destination, so direction has to be read by comparing the two.
+    """
+    assert resolve_phase("standby", "ready") is Phase.WARMING
+    assert resolve_phase("ready", "conditioning") is Phase.WARMING
+    assert resolve_phase("conditioning", "on") is Phase.WARMING
+    assert resolve_phase("on", "on") is Phase.ON
+
+
+def test_shutdown_is_visible_before_the_state_moves():
+    """The mirror case: still `on`, but already heading down."""
+    assert resolve_phase("on", "deconditioning") is Phase.COOLING
+    assert resolve_phase("on", "standby") is Phase.COOLING
+
+
+def test_settled_states_ignore_a_matching_target():
+    """A target equal to the state says nothing; the state decides."""
+    assert resolve_phase("standby", "standby") is Phase.OFF
+    assert resolve_phase("on", "on") is Phase.ON
+    assert resolve_phase("eco", "eco") is Phase.OFF
+
+
+def test_eco_to_standby_is_not_a_warm_up():
+    """Moving between two off states must not read as warming."""
+    assert resolve_phase("eco", "standby") is Phase.WARMING
+    assert resolve_phase("standby", "eco") is Phase.COOLING

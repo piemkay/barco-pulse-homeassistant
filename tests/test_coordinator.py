@@ -27,12 +27,13 @@ from custom_components.barco_pulse.exceptions import (
     BarcoStateError,
 )
 
-from .conftest import make_device_mock, unavailable_property
+from .conftest import detected_signal, make_device_mock, unavailable_property
 
+# Property names and shapes as returned by a real HDR CS.
 ACTIVE_PROPERTIES = {
     "illumination.sources.laser.power": 62.5,
-    "illumination.sources.laser.power.min": 20.0,
-    "illumination.sources.laser.power.max": 100.0,
+    "illumination.sources.laser.minpower": 14.04494382,
+    "illumination.sources.laser.maxpower": 100.0,
     "image.window.main.source": "HDMI",
     "image.brightness": 0.5,
     "image.contrast": 0.5,
@@ -328,7 +329,7 @@ async def test_input_locked_reports_signal(hass, config_entry):
     coordinator.device.list_source_connectors = AsyncMock(return_value=["HDMI"])
     wire_properties(
         coordinator.device,
-        {"image.connector.hdmi.detectedsignal": {"width": 3840, "height": 2160}},
+        {"image.connector.hdmi.detectedsignal": detected_signal(active=True)},
     )
 
     await coordinator.async_refresh()
@@ -337,11 +338,20 @@ async def test_input_locked_reports_signal(hass, config_entry):
 
 
 async def test_input_locked_false_without_signal(hass, config_entry):
-    """An empty descriptor means no signal, not unknown."""
+    """
+    A populated descriptor with active=false means no signal.
+
+    The projector returns every field whether or not anything is connected, so
+    "the dict is non-empty" is not evidence of a signal - it is always
+    non-empty.
+    """
     coordinator = make_coordinator(hass, config_entry)
     coordinator.device.get_state = AsyncMock(return_value="on")
     coordinator.device.list_source_connectors = AsyncMock(return_value=["HDMI"])
-    wire_properties(coordinator.device, {"image.connector.hdmi.detectedsignal": {}})
+    wire_properties(
+        coordinator.device,
+        {"image.connector.hdmi.detectedsignal": detected_signal(active=False)},
+    )
 
     await coordinator.async_refresh()
 
@@ -702,3 +712,49 @@ async def test_active_subscriptions_retried_when_projector_powers_up(
         for call in coordinator.device.subscribe_available_properties.await_args_list
     ]
     assert any("illumination.sources.laser.power" in a for a in retried)
+
+
+async def test_input_locked_ignores_a_populated_empty_descriptor(hass, config_entry):
+    """
+    A descriptor full of zeroes is not a signal.
+
+    Verified on real hardware with nothing connected: detectedsignal returns
+    29 populated fields with active=false. Treating "non-empty" as a lock
+    would report every input as permanently locked.
+    """
+    coordinator = make_coordinator(hass, config_entry)
+    coordinator.device.get_state = AsyncMock(return_value="on")
+    coordinator.device.list_source_connectors = AsyncMock(return_value=["L1 HDMI"])
+    wire_properties(
+        coordinator.device,
+        {"image.connector.l1hdmi.detectedsignal": detected_signal(active=False)},
+    )
+
+    await coordinator.async_refresh()
+
+    assert coordinator.data["input_locked"] is False
+
+
+async def test_laser_limits_use_the_real_property_names(hass, config_entry):
+    """
+    The limits are minpower/maxpower, not power.min/power.max.
+
+    The dotted names do not exist on the projector, and because a batched read
+    is all-or-nothing they took the whole active batch down with them - which
+    is why laser power, the source and the profile list all read empty.
+    """
+    coordinator = make_coordinator(hass, config_entry)
+    coordinator.device.get_state = AsyncMock(return_value="on")
+
+    await coordinator.async_refresh()
+
+    requested = {
+        name
+        for call in coordinator.device.get_properties.await_args_list
+        for name in call.args[0]
+    }
+    assert "illumination.sources.laser.minpower" in requested
+    assert "illumination.sources.laser.power.min" not in requested
+    assert coordinator.data["laser_min"] == pytest.approx(14.04, abs=0.01)
+    assert coordinator.data["laser_max"] == 100.0
+    assert coordinator.data["laser_power"] == 62.5

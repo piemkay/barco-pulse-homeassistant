@@ -10,7 +10,7 @@ from homeassistant.const import STATE_UNAVAILABLE, STATE_UNKNOWN
 
 from custom_components.barco_pulse.const import Phase
 
-from .conftest import make_device_mock
+from .conftest import detected_signal, make_device_mock
 from .test_coordinator import wire_properties
 
 PHASE_ENTITY = "sensor.test_projector_phase"
@@ -103,7 +103,7 @@ async def test_input_locked_reports_signal(hass, config_entry):
         config_entry,
         "on",
         "on",
-        extra={"image.connector.hdmi.detectedsignal": {"width": 3840}},
+        extra={"image.connector.hdmi.detectedsignal": detected_signal(active=True)},
         list_source_connectors=AsyncMock(return_value=["HDMI"]),
     )
 

@@ -92,24 +92,23 @@ PHASE_BY_STATE: dict[PowerState, Phase] = {
     PowerState.ERROR: Phase.ERROR,
 }
 
-# Target states that disambiguate a ``ready`` reading. ``system.targetstate``
-# reports where the unit is heading, which is authoritative and - unlike
-# tracking the previous state - survives a restart of the integration.
-WARMING_TARGET_STATES: frozenset[PowerState] = frozenset(
-    {
-        PowerState.ON,
-        PowerState.CONDITIONING,
-    }
-)
-
-COOLING_TARGET_STATES: frozenset[PowerState] = frozenset(
-    {
-        PowerState.STANDBY,
-        PowerState.ECO,
-        PowerState.BOOT,
-        PowerState.DECONDITIONING,
-    }
-)
+# Relative position of each state on the off -> on axis, used to read the
+# direction of travel out of ``system.targetstate``.
+#
+# Verified on an HDR CS: targetstate reports the NEXT step, not the final
+# destination. A power-on walks standby -> ready -> conditioning -> on with
+# the target consistently one step ahead of the state, and the projector sat
+# in `standby` with a target of `ready` for close to a minute before moving.
+# Comparing positions is what lets that count as "warming" rather than "off".
+STATE_ORDER: dict[PowerState, int] = {
+    PowerState.ECO: 0,
+    PowerState.STANDBY: 1,
+    PowerState.BOOT: 1,
+    PowerState.READY: 2,
+    PowerState.CONDITIONING: 3,
+    PowerState.ON: 4,
+    PowerState.SERVICE: 4,
+}
 
 # Previous raw states used to disambiguate ``ready`` when the projector does
 # not report a useful ``system.targetstate``.
@@ -180,15 +179,28 @@ SUBSCRIBED_PROPERTIES: tuple[str, ...] = (
 
 # Fallback transition timings, in seconds.
 #
-# These are only used when the projector does not expose a live countdown for
-# the leg in question. They were measured on an HDR CS (firmware 2.3.19) over
-# ten days of recorded state history, and are deliberately conservative:
-# reporting slightly too much remaining time is safer than declaring a
-# projector ready before it is.
+# Only used when the projector does not expose a live countdown for the leg in
+# question - the cooling `ready` leg reads `system.ready.timeout.remaining`
+# instead, and only falls back to COOLING_READY_SECONDS on firmware that does
+# not offer it.
+#
+# The warm-up figures come from one instrumented power-on of an HDR CS
+# (firmware 2.3.19) timed from the JSON-RPC side:
+#
+#     t+0s    poweron issued, targetstate -> ready
+#     t+51s   state -> ready
+#     t+61s   state -> conditioning
+#     t+62s   state -> on
+#
+# Note that this is far longer than the 3-7s in the original field notes,
+# which were taken from Home Assistant's state history - where a 30s standby
+# poll interval hides most of the standby leg. One sample is thin evidence, so
+# these are estimates for a progress indicator, not guarantees.
 DECONDITIONING_SECONDS = 180.0  # deconditioning -> ready
 COOLING_READY_SECONDS = 312.0  # ready (cooling) -> standby, if no live countdown
-CONDITIONING_SECONDS = 12.0  # standby -> conditioning -> on
-WARMUP_SECONDS = 7.0  # standby -> ready -> on
+WARMUP_FROM_OFF_SECONDS = 62.0  # standby -> on, whole sequence
+WARMUP_FROM_READY_SECONDS = 11.0  # ready (warming) -> on
+CONDITIONING_SECONDS = 2.0  # conditioning -> on
 
 # Configuration keys
 CONF_AUTH_CODE = "auth_code"
@@ -196,6 +208,17 @@ CONF_AUTH_CODE = "auth_code"
 # API constants
 PRESET_ASSIGNMENT_TUPLE_SIZE = 2  # [preset_num, profile_name]
 PRESET_MAX_NUMBER = 29  # Presets range from 0 to 29 (30 total)
+
+# Property names for the laser power limits.
+#
+# These are `minpower`/`maxpower`, NOT `power.min`/`power.max`. Verified by
+# introspecting a powered-up HDR CS: the dotted forms do not exist. Because a
+# batched property.get is all-or-nothing, the wrong names failed the whole
+# active-property batch on every poll, which is why laser power, the source
+# and the profile list all read empty even with the projector fully on.
+PROP_LASER_POWER = "illumination.sources.laser.power"
+PROP_LASER_MIN_POWER = "illumination.sources.laser.minpower"
+PROP_LASER_MAX_POWER = "illumination.sources.laser.maxpower"
 
 # Storage
 STORAGE_VERSION = 1

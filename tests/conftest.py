@@ -27,6 +27,29 @@ def unavailable_property(name: str) -> BarcoStateError:
     return BarcoStateError(f"Property not available: {name}")
 
 
+# The real descriptor is fully populated whether or not a signal is present;
+# only `active` distinguishes the two. Trimmed to the fields that matter.
+def detected_signal(*, active: bool) -> dict:
+    """Build a detectedsignal descriptor as the projector returns one."""
+    if active:
+        return {
+            "active": True,
+            "name": "3840x2160p60",
+            "horizontal_resolution": 3840,
+            "vertical_resolution": 2160,
+            "pixel_rate": 594000000,
+            "color_space": "RGB",
+        }
+    return {
+        "active": False,
+        "name": "",
+        "horizontal_resolution": 0,
+        "vertical_resolution": 0,
+        "pixel_rate": 0,
+        "color_space": "RGB",
+    }
+
+
 @pytest.fixture(autouse=True)
 def auto_enable_custom_integrations(enable_custom_integrations):
     """Enable loading of the custom integration in every test."""

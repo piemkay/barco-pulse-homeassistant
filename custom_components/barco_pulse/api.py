@@ -12,7 +12,11 @@ import logging
 import time
 from typing import TYPE_CHECKING, Any
 
-from .const import PRESET_ASSIGNMENT_TUPLE_SIZE
+from .const import (
+    PRESET_ASSIGNMENT_TUPLE_SIZE,
+    PROP_LASER_MAX_POWER,
+    PROP_LASER_MIN_POWER,
+)
 from .exceptions import (
     BarcoApiError,
     BarcoAuthError,
@@ -972,8 +976,8 @@ class BarcoDevice:
             Tuple of (min_power, max_power)
 
         """
-        min_power = await self.get_property("illumination.sources.laser.power.min")
-        max_power = await self.get_property("illumination.sources.laser.power.max")
+        min_power = await self.get_property(PROP_LASER_MIN_POWER)
+        max_power = await self.get_property(PROP_LASER_MAX_POWER)
         return (float(min_power), float(max_power))
 
     async def get_brightness(self) -> float:
