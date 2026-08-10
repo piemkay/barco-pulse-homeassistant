@@ -27,7 +27,7 @@ from custom_components.barco_pulse.exceptions import (
     BarcoStateError,
 )
 
-from .conftest import make_device_mock
+from .conftest import make_device_mock, unavailable_property
 
 ACTIVE_PROPERTIES = {
     "illumination.sources.laser.power": 62.5,
@@ -58,10 +58,29 @@ def property_responder(extra: dict | None = None):
     return _get_properties
 
 
+def single_property_responder(extra: dict | None = None):
+    """Build a get_property side effect answering from the same table."""
+    table = {**INFO_PROPERTIES, **ACTIVE_PROPERTIES, **(extra or {})}
+
+    async def _get_property(name):
+        if name not in table:
+            raise unavailable_property(name)
+        return table[name]
+
+    return _get_property
+
+
+def wire_properties(device, extra: dict | None = None):
+    """Point both property read paths at the same table."""
+    device.get_properties = AsyncMock(side_effect=property_responder(extra))
+    device.get_property = AsyncMock(side_effect=single_property_responder(extra))
+    return device
+
+
 def make_coordinator(hass, config_entry, device=None, **device_overrides):
     """Build a coordinator wired to a mocked device."""
     device = device or make_device_mock(**device_overrides)
-    device.get_properties = AsyncMock(side_effect=property_responder())
+    wire_properties(device)
     return BarcoDataUpdateCoordinator(hass, device, config_entry=config_entry)
 
 
@@ -96,14 +115,13 @@ async def test_cooling_remaining_prefers_device_countdown(hass, config_entry):
     coordinator = make_coordinator(hass, config_entry)
     coordinator.device.get_state = AsyncMock(return_value="ready")
     coordinator.device.get_target_state = AsyncMock(return_value="standby")
-    coordinator.device.get_properties = AsyncMock(
-        side_effect=property_responder(
-            {
-                "system.ready.timeout.remaining": 258,
-                "system.ready.timeout.duration": 300,
-                "system.ready.timeout.enable": True,
-            }
-        )
+    wire_properties(
+        coordinator.device,
+        {
+            "system.ready.timeout.remaining": 258,
+            "system.ready.timeout.duration": 300,
+            "system.ready.timeout.enable": True,
+        },
     )
 
     await coordinator.async_refresh()
@@ -129,13 +147,9 @@ async def test_deconditioning_remaining_covers_both_legs(hass, config_entry):
     """Cooling from deconditioning counts the ready window too."""
     coordinator = make_coordinator(hass, config_entry)
     coordinator.device.get_state = AsyncMock(return_value="deconditioning")
-    coordinator.device.get_properties = AsyncMock(
-        side_effect=property_responder(
-            {
-                "system.ready.timeout.duration": 300,
-                "system.ready.timeout.enable": True,
-            }
-        )
+    wire_properties(
+        coordinator.device,
+        {"system.ready.timeout.duration": 300, "system.ready.timeout.enable": True},
     )
 
     await coordinator.async_refresh()
@@ -151,13 +165,9 @@ async def test_no_remaining_when_ready_timeout_disabled(hass, config_entry):
     coordinator = make_coordinator(hass, config_entry)
     coordinator.device.get_state = AsyncMock(return_value="ready")
     coordinator.device.get_target_state = AsyncMock(return_value="standby")
-    coordinator.device.get_properties = AsyncMock(
-        side_effect=property_responder(
-            {
-                "system.ready.timeout.remaining": 120,
-                "system.ready.timeout.enable": False,
-            }
-        )
+    wire_properties(
+        coordinator.device,
+        {"system.ready.timeout.remaining": 120, "system.ready.timeout.enable": False},
     )
 
     await coordinator.async_refresh()
@@ -316,10 +326,9 @@ async def test_input_locked_reports_signal(hass, config_entry):
     coordinator = make_coordinator(hass, config_entry)
     coordinator.device.get_state = AsyncMock(return_value="on")
     coordinator.device.list_source_connectors = AsyncMock(return_value=["HDMI"])
-    coordinator.device.get_properties = AsyncMock(
-        side_effect=property_responder(
-            {"image.connector.hdmi.detectedsignal": {"width": 3840, "height": 2160}}
-        )
+    wire_properties(
+        coordinator.device,
+        {"image.connector.hdmi.detectedsignal": {"width": 3840, "height": 2160}},
     )
 
     await coordinator.async_refresh()
@@ -332,9 +341,7 @@ async def test_input_locked_false_without_signal(hass, config_entry):
     coordinator = make_coordinator(hass, config_entry)
     coordinator.device.get_state = AsyncMock(return_value="on")
     coordinator.device.list_source_connectors = AsyncMock(return_value=["HDMI"])
-    coordinator.device.get_properties = AsyncMock(
-        side_effect=property_responder({"image.connector.hdmi.detectedsignal": {}})
-    )
+    wire_properties(coordinator.device, {"image.connector.hdmi.detectedsignal": {}})
 
     await coordinator.async_refresh()
 
@@ -379,7 +386,7 @@ async def test_push_setup_subscribes(hass, config_entry):
 
     assert await coordinator.async_setup_push() is True
 
-    coordinator.device.subscribe_properties.assert_awaited_once()
+    coordinator.device.subscribe_available_properties.assert_awaited()
     assert coordinator.push_active is True
     assert coordinator.update_interval == PUSH_POLLING_INTERVAL
 
@@ -388,9 +395,7 @@ async def test_push_setup_falls_back_to_polling(hass, config_entry):
     """Firmware that rejects subscriptions keeps the polling behaviour."""
     coordinator = make_coordinator(hass, config_entry)
     coordinator.device.get_state = AsyncMock(return_value="on")
-    coordinator.device.subscribe_properties = AsyncMock(
-        side_effect=BarcoStateError("unsupported")
-    )
+    coordinator.device.subscribe_available_properties = AsyncMock(return_value=set())
     await coordinator.async_refresh()
 
     assert await coordinator.async_setup_push() is False
@@ -563,3 +568,137 @@ async def test_update_interval_is_a_timedelta(hass, config_entry):
     await coordinator.async_refresh()
 
     assert isinstance(coordinator.update_interval, timedelta)
+
+
+# ----------------------------------------------------------------------
+# Behaviours verified against a real HDR CS (firmware 2.3.19)
+# ----------------------------------------------------------------------
+
+
+async def test_ready_duration_survives_uninitialised_remaining(hass, config_entry):
+    """
+    The configured duration must not be lost with the countdown.
+
+    On real hardware `system.ready.timeout.remaining` is uninitialised unless
+    the timer is running, and a batched read is all-or-nothing - so fetching
+    it together with the duration loses both.
+    """
+    coordinator = make_coordinator(hass, config_entry)
+    coordinator.device.get_state = AsyncMock(return_value="deconditioning")
+
+    table = {
+        **INFO_PROPERTIES,
+        **ACTIVE_PROPERTIES,
+        "system.ready.timeout.duration": 300,
+        "system.ready.timeout.enable": True,
+    }
+
+    async def _get_properties(names):
+        if "system.ready.timeout.remaining" in names:
+            raise unavailable_property("system.ready.timeout.remaining")
+        return {name: table[name] for name in names if name in table}
+
+    async def _get_property(name):
+        if name == "system.ready.timeout.remaining":
+            raise unavailable_property(name)
+        return table.get(name)
+
+    coordinator.device.get_properties = AsyncMock(side_effect=_get_properties)
+    coordinator.device.get_property = AsyncMock(side_effect=_get_property)
+
+    await coordinator.async_refresh()
+
+    assert coordinator.data["ready_timeout_duration"] == 300
+    # 180s deconditioning + the projector's own 300s ready window, not the
+    # 312s fallback constant.
+    assert coordinator.data["phase_remaining"] == pytest.approx(480, abs=2)
+
+
+async def test_active_properties_survive_one_missing_property(hass, config_entry):
+    """
+    One unavailable property must not empty the whole batch.
+
+    A batched property.get is all-or-nothing on the projector, so without a
+    per-property fallback a single missing value takes the profile list, the
+    source and the laser power with it.
+    """
+    coordinator = make_coordinator(hass, config_entry)
+    coordinator.device.get_state = AsyncMock(return_value="ready")
+    coordinator.device.get_target_state = AsyncMock(return_value="on")
+
+    table = {**INFO_PROPERTIES, **ACTIVE_PROPERTIES}
+
+    async def _get_properties(names):
+        if "image.brightness" in names:
+            raise unavailable_property("image.brightness")
+        return {name: table[name] for name in names if name in table}
+
+    async def _get_property(name):
+        if name in ("image.brightness", "system.ready.timeout.remaining"):
+            raise unavailable_property(name)
+        return table.get(name)
+
+    coordinator.device.get_properties = AsyncMock(side_effect=_get_properties)
+    coordinator.device.get_property = AsyncMock(side_effect=_get_property)
+
+    await coordinator.async_refresh()
+
+    assert coordinator.data["profiles"] == ["HDR 260 HDMI", "SDR"]
+    assert coordinator.data["source"] == "HDMI"
+    assert coordinator.data["laser_power"] == 62.5
+    assert coordinator.data.get("brightness") is None
+
+
+async def test_push_enabled_even_when_projector_is_in_standby(hass, config_entry):
+    """
+    Push must survive a Home Assistant restart while the projector is off.
+
+    In standby the projector exposes no `illumination` or `image` object, so
+    subscribing to the full set in one batch fails and would silently leave
+    the integration polling forever - the common case, not the edge case.
+    """
+    coordinator = make_coordinator(hass, config_entry)
+    coordinator.device.get_state = AsyncMock(return_value="standby")
+
+    async def _subscribe(names):
+        available = {n for n in names if n.startswith("system.")}
+        if not available:
+            return set()
+        return available
+
+    coordinator.device.subscribe_available_properties = AsyncMock(
+        side_effect=_subscribe
+    )
+    await coordinator.async_refresh()
+
+    assert await coordinator.async_setup_push() is True
+    assert coordinator.push_active is True
+
+
+async def test_active_subscriptions_retried_when_projector_powers_up(
+    hass, config_entry
+):
+    """The properties missing in standby are subscribed once they appear."""
+    coordinator = make_coordinator(hass, config_entry)
+    coordinator.device.get_state = AsyncMock(return_value="standby")
+    coordinator.device.subscribe_available_properties = AsyncMock(
+        side_effect=lambda names: {n for n in names if n.startswith("system.")}
+    )
+    await coordinator.async_refresh()
+    await coordinator.async_setup_push()
+
+    attempted = [
+        call.args[0]
+        for call in coordinator.device.subscribe_available_properties.await_args_list
+    ]
+    assert any("illumination.sources.laser.power" in a for a in attempted)
+
+    coordinator.device.subscribe_available_properties.reset_mock()
+    coordinator.device.get_state = AsyncMock(return_value="on")
+    await coordinator.async_refresh()
+
+    retried = [
+        call.args[0]
+        for call in coordinator.device.subscribe_available_properties.await_args_list
+    ]
+    assert any("illumination.sources.laser.power" in a for a in retried)

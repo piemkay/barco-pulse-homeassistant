@@ -11,7 +11,7 @@ from homeassistant.const import STATE_UNAVAILABLE, STATE_UNKNOWN
 from custom_components.barco_pulse.const import Phase
 
 from .conftest import make_device_mock
-from .test_coordinator import property_responder
+from .test_coordinator import wire_properties
 
 PHASE_ENTITY = "sensor.test_projector_phase"
 REMAINING_ENTITY = "sensor.test_projector_phase_remaining"
@@ -25,7 +25,7 @@ async def setup_with(hass, config_entry, state, target=None, extra=None, **overr
     device = make_device_mock(**overrides)
     device.get_state = AsyncMock(return_value=state)
     device.get_target_state = AsyncMock(return_value=target)
-    device.get_properties = AsyncMock(side_effect=property_responder(extra))
+    wire_properties(device, extra)
     device.get_available_sources = AsyncMock(return_value=["HDMI"])
 
     with patch("custom_components.barco_pulse.BarcoDevice", return_value=device):

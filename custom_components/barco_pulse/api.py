@@ -186,7 +186,7 @@ class BarcoDevice:
                 await self.authenticate(self.auth_code)
             # Restore any subscriptions the previous connection had.
             if self._subscriptions:
-                await self._subscribe_properties(sorted(self._subscriptions))
+                await self._restore_subscriptions()
         except Exception:
             self._connecting = False
             await self._disconnect_locked()
@@ -697,6 +697,63 @@ class BarcoDevice:
     async def _subscribe_properties(self, property_names: list[str]) -> None:
         """Send property.subscribe without touching subscription bookkeeping."""
         await self._send_request("property.subscribe", {"property": property_names})
+
+    async def _restore_subscriptions(self) -> None:
+        """
+        Re-establish subscriptions on a rebuilt connection.
+
+        Done one at a time and tolerantly: the projector may have dropped to
+        standby since the previous connection, and the objects behind some of
+        those properties no longer exist. A batched restore would fail as a
+        whole and take the new connection down with it.
+        """
+        for name in sorted(self._subscriptions):
+            try:
+                await self._subscribe_properties([name])
+            except (BarcoStateError, BarcoApiError) as err:
+                _LOGGER.debug("Not restoring subscription to %s: %s", name, err)
+                self._subscriptions.discard(name)
+
+    async def subscribe_available_properties(
+        self, property_names: Iterable[str]
+    ) -> set[str]:
+        """
+        Subscribe to whichever of these properties the projector exposes.
+
+        Subscribes one property at a time, because ``property.subscribe`` is
+        all-or-nothing: one name the projector does not currently expose fails
+        the whole batch. Properties under objects that only exist while the
+        projector is powered up are therefore skipped in standby, and can be
+        picked up on a later call.
+
+        Args:
+            property_names: Property names to try to observe
+
+        Returns:
+            The names that are now subscribed
+
+        Raises:
+            BarcoConnectionError: If the connection fails
+
+        """
+        subscribed: set[str] = set()
+
+        for name in sorted(set(property_names)):
+            if name in self._subscriptions:
+                subscribed.add(name)
+                continue
+            try:
+                await self._subscribe_properties([name])
+            except (BarcoStateError, BarcoApiError) as err:
+                _LOGGER.debug("Cannot subscribe to %s right now: %s", name, err)
+                continue
+            self._subscriptions.add(name)
+            subscribed.add(name)
+
+        if subscribed:
+            _LOGGER.debug("Subscribed to %s", sorted(subscribed))
+
+        return subscribed
 
     async def subscribe_properties(self, property_names: Iterable[str]) -> None:
         """

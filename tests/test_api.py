@@ -372,3 +372,77 @@ def test_parse_property_changed_ignores_junk():
     """Malformed payloads yield nothing rather than raising."""
     assert BarcoDevice._parse_property_changed(None) == {}
     assert BarcoDevice._parse_property_changed({"property": "x"}) == {}
+
+
+async def test_batched_subscribe_is_all_or_nothing_on_the_device(device, projector):
+    """
+    Reproduce the projector's actual batching behaviour.
+
+    Verified on an HDR CS in standby: one property the projector does not
+    expose fails the whole batched subscribe.
+    """
+    projector.unavailable.add("illumination.sources.laser.power")
+    projector.start_autoresponder()
+
+    with pytest.raises(BarcoStateError):
+        await device.subscribe_properties(
+            ["system.state", "illumination.sources.laser.power"]
+        )
+
+
+async def test_subscribe_available_skips_missing_properties(device, projector):
+    """
+    Properties that do not exist yet must not block the ones that do.
+
+    In standby the projector has no `illumination` object at all, so a naive
+    batched subscribe leaves the integration with no subscription whatsoever.
+    """
+    projector.unavailable.add("illumination.sources.laser.power")
+    projector.start_autoresponder()
+
+    subscribed = await device.subscribe_available_properties(
+        ["system.state", "system.targetstate", "illumination.sources.laser.power"]
+    )
+
+    assert subscribed == {"system.state", "system.targetstate"}
+    assert device.subscriptions == {"system.state", "system.targetstate"}
+
+
+async def test_subscribe_available_picks_up_properties_later(device, projector):
+    """A property that appears once the projector powers up gets subscribed."""
+    projector.unavailable.add("illumination.sources.laser.power")
+    projector.start_autoresponder()
+    await device.subscribe_available_properties(["illumination.sources.laser.power"])
+    assert device.subscriptions == frozenset()
+
+    projector.unavailable.clear()
+    subscribed = await device.subscribe_available_properties(
+        ["illumination.sources.laser.power"]
+    )
+
+    assert subscribed == {"illumination.sources.laser.power"}
+
+
+async def test_reconnect_drops_subscriptions_that_no_longer_exist(device, projector):
+    """
+    A reconnect while the projector is off must still succeed.
+
+    Restoring subscriptions in one batch would fail and take the freshly built
+    connection down with it.
+    """
+    projector.start_autoresponder()
+    await device.subscribe_available_properties(
+        ["system.state", "illumination.sources.laser.power"]
+    )
+    assert len(device.subscriptions) == 2
+
+    # The projector drops to standby while we are disconnected.
+    projector.unavailable.add("illumination.sources.laser.power")
+    projector.reader.feed_eof()
+    await asyncio.sleep(0)
+
+    projector.properties["system.state"] = "standby"
+    assert await device.get_state() == "standby"
+
+    assert device.connected is True
+    assert device.subscriptions == {"system.state"}

@@ -7,16 +7,16 @@ from unittest.mock import AsyncMock, patch
 from homeassistant.config_entries import ConfigEntryState
 
 from custom_components.barco_pulse.const import (
+    ACTIVE_SUBSCRIBED_PROPERTIES,
+    CORE_SUBSCRIBED_PROPERTIES,
     PUSH_POLLING_INTERVAL,
-    SUBSCRIBED_PROPERTIES,
 )
 from custom_components.barco_pulse.exceptions import (
     BarcoConnectionError,
-    BarcoStateError,
 )
 
 from .conftest import make_device_mock
-from .test_coordinator import property_responder
+from .test_coordinator import wire_properties
 
 
 async def setup_entry(hass, config_entry, device):
@@ -31,7 +31,7 @@ def make_device(state="on", **overrides):
     """Build a device mock that answers a normal refresh."""
     device = make_device_mock(**overrides)
     device.get_state = AsyncMock(return_value=state)
-    device.get_properties = AsyncMock(side_effect=property_responder())
+    wire_properties(device)
     return device
 
 
@@ -42,7 +42,11 @@ async def test_setup_subscribes_to_state_properties(hass, config_entry):
     assert await setup_entry(hass, config_entry, device) is True
     assert config_entry.state is ConfigEntryState.LOADED
 
-    device.subscribe_properties.assert_awaited_once_with(SUBSCRIBED_PROPERTIES)
+    attempted = [
+        call.args[0] for call in device.subscribe_available_properties.await_args_list
+    ]
+    assert CORE_SUBSCRIBED_PROPERTIES in attempted
+    assert ACTIVE_SUBSCRIBED_PROPERTIES in attempted
     coordinator = config_entry.runtime_data.coordinator
     assert coordinator.push_active is True
     assert coordinator.update_interval == PUSH_POLLING_INTERVAL
@@ -50,9 +54,8 @@ async def test_setup_subscribes_to_state_properties(hass, config_entry):
 
 async def test_setup_survives_unsupported_subscriptions(hass, config_entry):
     """Firmware without property.subscribe still loads, just by polling."""
-    device = make_device(
-        subscribe_properties=AsyncMock(side_effect=BarcoStateError("unsupported"))
-    )
+    # Firmware that does not expose system.state for subscription at all.
+    device = make_device(subscribe_available_properties=AsyncMock(return_value=set()))
 
     assert await setup_entry(hass, config_entry, device) is True
     assert config_entry.state is ConfigEntryState.LOADED

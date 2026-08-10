@@ -14,6 +14,17 @@ from pytest_homeassistant_custom_component.common import MockConfigEntry
 
 from custom_components.barco_pulse.api import BarcoDevice
 from custom_components.barco_pulse.const import DOMAIN
+from custom_components.barco_pulse.exceptions import BarcoStateError
+
+
+def unavailable_property(name: str) -> BarcoStateError:
+    """
+    Build the error a real projector returns for a property it cannot answer.
+
+    Two distinct causes look the same to a caller: the object does not exist
+    in the current state (-32601), or the value is uninitialised (-32000).
+    """
+    return BarcoStateError(f"Property not available: {name}")
 
 
 @pytest.fixture(autouse=True)
@@ -100,6 +111,11 @@ class FakeProjector:
         self.errors: dict[str, dict[str, Any]] = {}
         self.properties: dict[str, Any] = {}
         self.silent_methods: set[str] = set()
+        # Properties the projector does not currently expose. Verified on real
+        # hardware: in standby the whole `illumination`/`image`/`profile`
+        # object tree is absent, and `system.ready.timeout.remaining` is
+        # uninitialised whenever the timer is not running.
+        self.unavailable: set[str] = set()
         self._auto_task: asyncio.Task[None] | None = None
         self._seen = 0
         self._all_requests: list[dict[str, Any]] = []
@@ -119,6 +135,19 @@ class FakeProjector:
     def all_requests(self) -> list[dict[str, Any]]:
         """Return every request written across all connections."""
         return [*self._all_requests, *self.writer.requests()]
+
+    def _requested_properties(self, request: dict[str, Any]) -> list[str]:
+        """Return the property names a request refers to, if any."""
+        method = request.get("method")
+        if method not in ("property.get", "property.subscribe", "property.unsubscribe"):
+            return []
+        params = request.get("params")
+        if not isinstance(params, dict):
+            return []
+        wanted = params.get("property")
+        if isinstance(wanted, str):
+            return [wanted]
+        return list(wanted) if isinstance(wanted, list) else []
 
     def result_for(self, request: dict[str, Any]) -> Any:
         """Compute the result payload for one request."""
@@ -142,7 +171,22 @@ class FakeProjector:
         if method in self.silent_methods:
             return
 
-        if method in self.errors:
+        # A batched property request is all-or-nothing on the real projector:
+        # one name it cannot answer fails the whole request.
+        blocked = [
+            n for n in self._requested_properties(request) if n in self.unavailable
+        ]
+
+        if blocked:
+            payload = {
+                "jsonrpc": "2.0",
+                "id": request["id"],
+                "error": {
+                    "code": -32601,
+                    "message": f"Property not found: {blocked[0]}",
+                },
+            }
+        elif method in self.errors:
             payload = {
                 "jsonrpc": "2.0",
                 "id": request["id"],
@@ -217,6 +261,13 @@ def make_device_mock(**overrides: Any) -> MagicMock:
     mock.get_state = AsyncMock(return_value="standby")
     mock.get_target_state = AsyncMock(return_value=None)
     mock.get_properties = AsyncMock(return_value={})
+    # Must raise rather than return a MagicMock: a bare MagicMock supports
+    # __float__ (returning 1.0), which would quietly turn "no value" into a
+    # plausible-looking number.
+    mock.get_property = AsyncMock(side_effect=unavailable_property)
+    mock.subscribe_available_properties = AsyncMock(
+        side_effect=lambda names: set(names)
+    )
     mock.get_available_sources = AsyncMock(return_value=[])
     mock.list_source_connectors = AsyncMock(return_value=[])
     mock.subscribe_properties = AsyncMock()

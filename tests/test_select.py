@@ -11,7 +11,7 @@ from homeassistant.exceptions import HomeAssistantError
 from custom_components.barco_pulse.const import ATTR_SHADOW_SOURCE, ATTR_VERIFIED
 
 from .conftest import make_device_mock
-from .test_coordinator import property_responder
+from .test_coordinator import wire_properties
 
 PROFILE_ENTITY = "select.test_projector_profile"
 PRESET_ENTITY = "select.test_projector_preset"
@@ -22,7 +22,7 @@ async def setup_integration(hass, config_entry, state="on", **overrides):
     """Set up the integration against a mocked device."""
     device = make_device_mock(**overrides)
     device.get_state = AsyncMock(return_value=state)
-    device.get_properties = AsyncMock(side_effect=property_responder())
+    wire_properties(device)
     device.get_available_sources = AsyncMock(return_value=["HDMI", "SDI"])
 
     with patch("custom_components.barco_pulse.BarcoDevice", return_value=device):

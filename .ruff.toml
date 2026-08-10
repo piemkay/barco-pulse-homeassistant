@@ -73,4 +73,7 @@ max-statements = 60
     "PLR2004", # Allow magic values in tests
     "E501",    # Allow long lines in tests
     "TRY300",  # Allow return in try block in tests
+    "EM101",   # Allow literal messages when building test doubles' errors
+    "EM102",   # Allow f-string messages when building test doubles' errors
+    "TRY003",  # Exception message style is production-code hygiene
 ]

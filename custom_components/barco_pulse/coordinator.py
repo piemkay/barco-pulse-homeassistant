@@ -20,11 +20,13 @@ from homeassistant.helpers.update_coordinator import DataUpdateCoordinator, Upda
 
 from .const import (
     ACTIVE_STATES,
+    ACTIVE_SUBSCRIBED_PROPERTIES,
     CLOSE_CONNECTION_AFTER_UPDATE,
     CONDITIONING_SECONDS,
     COOLING_PREDECESSORS,
     COOLING_READY_SECONDS,
     COOLING_TARGET_STATES,
+    CORE_SUBSCRIBED_PROPERTIES,
     DECONDITIONING_SECONDS,
     DEFAULT_POLLING_INTERVAL,
     NAME,
@@ -35,7 +37,6 @@ from .const import (
     PUSH_POLLING_INTERVAL,
     STORAGE_KEY_TEMPLATE,
     STORAGE_VERSION,
-    SUBSCRIBED_PROPERTIES,
     TRANSITIONAL_PHASES,
     WARMING_PREDECESSORS,
     WARMING_TARGET_STATES,
@@ -68,8 +69,9 @@ SHADOW_RESTORED = "restored"  # read back from storage after a restart
 # Sentinel distinguishing "argument omitted" from an explicit None state
 _UNSET = object()
 
-_READY_TIMEOUT_PROPERTIES = (
-    "system.ready.timeout.remaining",
+# Always readable. Kept apart from `system.ready.timeout.remaining`, which is
+# only initialised while the timer runs - see _get_ready_timeout.
+_READY_TIMEOUT_CONFIG = (
     "system.ready.timeout.duration",
     "system.ready.timeout.enable",
 )
@@ -251,19 +253,35 @@ class BarcoDataUpdateCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         """
         Subscribe to the properties that matter and wire up the listeners.
 
+        Only the core properties decide whether push is usable. The rest live
+        under objects that do not exist while the projector is in standby, so
+        they are attempted opportunistically here and retried whenever it
+        powers up.
+
         Returns:
-            True if the projector accepted the subscription. On failure the
-            coordinator keeps polling at the per-state interval, so this is a
-            latency optimisation rather than a hard requirement.
+            True if the projector accepted the core subscriptions. On failure
+            the coordinator keeps polling at the per-state interval, so this is
+            a latency optimisation rather than a hard requirement.
 
         """
         try:
-            await self.device.subscribe_properties(SUBSCRIBED_PROPERTIES)
-        except (BarcoApiError, BarcoStateError, BarcoConnectionError) as err:
+            subscribed = await self.device.subscribe_available_properties(
+                CORE_SUBSCRIBED_PROPERTIES
+            )
+        except BarcoConnectionError as err:
             _LOGGER.info(
                 "Property subscriptions unavailable on %s (%s); using polling only",
                 self.device.host,
                 err,
+            )
+            return False
+
+        missing = set(CORE_SUBSCRIBED_PROPERTIES) - subscribed
+        if missing:
+            _LOGGER.info(
+                "Projector %s does not expose %s; using polling only",
+                self.device.host,
+                sorted(missing),
             )
             return False
 
@@ -275,8 +293,27 @@ class BarcoDataUpdateCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         )
         self._push_active = True
         self._apply_update_interval()
-        _LOGGER.debug("Subscribed to %s", list(SUBSCRIBED_PROPERTIES))
+
+        await self._subscribe_active_properties()
         return True
+
+    async def _subscribe_active_properties(self) -> None:
+        """
+        Try to subscribe to the properties that only exist when powered up.
+
+        Safe to call repeatedly: already-subscribed names are skipped, and
+        names the projector still does not expose are simply left for the next
+        attempt.
+        """
+        if not self._push_active:
+            return
+
+        try:
+            await self.device.subscribe_available_properties(
+                ACTIVE_SUBSCRIBED_PROPERTIES
+            )
+        except BarcoConnectionError as err:
+            _LOGGER.debug("Could not subscribe to active properties: %s", err)
 
     async def async_shutdown(self) -> None:
         """Tear down listeners and subscriptions."""
@@ -659,8 +696,9 @@ class BarcoDataUpdateCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         ]
 
         try:
-            # Fetch all properties in a single batch request
-            results = await self.device.get_properties(property_names)
+            # Fetch all properties in a single batch request, degrading to
+            # individual reads if the projector rejects the batch
+            results = await self._get_properties_resilient(property_names)
 
             # Validate response type
             if not isinstance(results, dict):
@@ -706,6 +744,36 @@ class BarcoDataUpdateCoordinator(DataUpdateCoordinator[dict[str, Any]]):
 
         return data
 
+    async def _get_properties_resilient(
+        self, property_names: list[str]
+    ) -> dict[str, Any]:
+        """
+        Read properties, tolerating ones the projector cannot currently answer.
+
+        A batched ``property.get`` is all-or-nothing: a single property that is
+        missing or uninitialised fails the entire request. Batching is still
+        worth attempting because it is one round trip, but a failure must not
+        cost every other value in the batch - that is what used to leave the
+        profile list and laser power empty together.
+        """
+        try:
+            results = await self.device.get_properties(property_names)
+        except (BarcoStateError, BarcoApiError) as err:
+            _LOGGER.debug("Batch read rejected (%s); falling back to per-property", err)
+        else:
+            if isinstance(results, dict):
+                return results
+            _LOGGER.warning("Invalid properties response type: %s", type(results))
+
+        data: dict[str, Any] = {}
+        for name in property_names:
+            try:
+                data[name] = await self.device.get_property(name)
+            except (BarcoStateError, BarcoApiError):
+                _LOGGER.debug("Property %s not available in current state", name)
+
+        return data
+
     async def _get_input_locked(self, source: Any) -> bool | None:
         """
         Report whether the active source has a signal on any of its connectors.
@@ -748,29 +816,39 @@ class BarcoDataUpdateCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         return any(_signal_detected(value) for value in results.values())
 
     async def _get_ready_timeout(self) -> dict[str, Any]:
-        """Read the projector's own countdown out of the ready state."""
+        """
+        Read the projector's own countdown out of the ready state.
+
+        ``system.ready.timeout.remaining`` is only initialised while the timer
+        is actually running; reading it at any other time fails with -32000.
+        Since a batched property.get is all-or-nothing, it has to be fetched
+        separately or it would take the configured duration down with it.
+        """
+        data: dict[str, Any] = {}
+
         try:
-            results = await self.device.get_properties(list(_READY_TIMEOUT_PROPERTIES))
+            results = await self.device.get_properties(list(_READY_TIMEOUT_CONFIG))
         except (BarcoStateError, BarcoApiError) as err:
-            _LOGGER.debug("Ready timeout properties unavailable: %s", err)
-            return {}
+            _LOGGER.debug("Ready timeout configuration unavailable: %s", err)
+        else:
+            if isinstance(results, dict):
+                duration = _as_float(results.get("system.ready.timeout.duration"))
+                if duration:
+                    self._ready_timeout_duration = duration
+                data["ready_timeout_duration"] = duration
+                data["ready_timeout_enabled"] = bool(
+                    results.get("system.ready.timeout.enable", True)
+                )
 
-        if not isinstance(results, dict):
-            return {}
+        try:
+            remaining = await self.device.get_property("system.ready.timeout.remaining")
+        except (BarcoStateError, BarcoApiError):
+            # Expected whenever the projector is not counting down.
+            _LOGGER.debug("Ready timeout is not running")
+        else:
+            data["ready_timeout_remaining"] = _as_float(remaining)
 
-        duration = _as_float(results.get("system.ready.timeout.duration"))
-        if duration:
-            self._ready_timeout_duration = duration
-
-        return {
-            "ready_timeout_remaining": _as_float(
-                results.get("system.ready.timeout.remaining")
-            ),
-            "ready_timeout_duration": duration,
-            "ready_timeout_enabled": bool(
-                results.get("system.ready.timeout.enable", True)
-            ),
-        }
+        return data
 
     def _parse_preset_assignments(self, preset_data: Any) -> dict[str, Any]:
         """Parse preset assignments from API response."""
@@ -866,6 +944,9 @@ class BarcoDataUpdateCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         power_state = as_power_state(state)
         if power_state is not None and power_state in ACTIVE_STATES:
             data.update(await self._get_active_properties())
+            # The objects behind these only exist once the projector is up, so
+            # a subscription attempted in standby has to be retried here.
+            await self._subscribe_active_properties()
         elif power_state is None:
             _LOGGER.debug("Unknown state %s, skipping active properties", state)
 

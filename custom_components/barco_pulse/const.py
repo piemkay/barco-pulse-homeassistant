@@ -155,13 +155,27 @@ DEFAULT_POLLING_INTERVAL = timedelta(seconds=10)
 PUSH_POLLING_INTERVAL = timedelta(seconds=90)
 
 # Properties subscribed to when the projector supports property.subscribe.
-# system.state and system.targetstate together drive phase resolution; the
-# other two are the values consumers act on most often.
-SUBSCRIBED_PROPERTIES: tuple[str, ...] = (
+#
+# The split matters. Verified on an HDR CS (firmware 2.3.19): in standby the
+# projector's object tree contains no `illumination`, `image` or `profile`
+# object at all, so subscribing to anything under them fails with -32601. A
+# batched subscribe is all-or-nothing, so mixing the two groups in one call
+# means no subscription at all whenever the projector happens to be off.
+CORE_SUBSCRIBED_PROPERTIES: tuple[str, ...] = (
     "system.state",
     "system.targetstate",
+)
+
+# Only exist while the projector is powered up, so they are subscribed to
+# separately and re-attempted whenever it becomes active.
+ACTIVE_SUBSCRIBED_PROPERTIES: tuple[str, ...] = (
     "illumination.sources.laser.power",
     "image.window.main.source",
+)
+
+SUBSCRIBED_PROPERTIES: tuple[str, ...] = (
+    *CORE_SUBSCRIBED_PROPERTIES,
+    *ACTIVE_SUBSCRIBED_PROPERTIES,
 )
 
 # Fallback transition timings, in seconds.
