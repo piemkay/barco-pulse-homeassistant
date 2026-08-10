@@ -3,11 +3,11 @@
 from __future__ import annotations
 
 import logging
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Any
 
 from homeassistant.components.select import SelectEntity
 
-from .const import PRESET_MAX_NUMBER, PowerState
+from .const import ATTR_SHADOW_SOURCE, ATTR_VERIFIED, PRESET_MAX_NUMBER, PowerState
 from .entity import BarcoEntity
 from .helpers import (
     format_preset_display,
@@ -25,6 +25,30 @@ if TYPE_CHECKING:
     from .data import BarcoRuntimeData
 
 _LOGGER = logging.getLogger(__name__)
+
+# States in which the projector accepts source, profile and preset changes
+SELECTABLE_STATES = (PowerState.ON, PowerState.READY)
+
+
+class BarcoShadowedSelectMixin:
+    """
+    Mixin for selects whose current value cannot be read back.
+
+    Activating a profile or preset just applies a bundle of settings; the
+    projector has nothing to report afterwards. These entities therefore
+    surface the last value this integration activated, flagged as unverified
+    so consumers can tell a shadow from a real readback.
+    """
+
+    coordinator: BarcoDataUpdateCoordinator
+
+    @property
+    def extra_state_attributes(self) -> dict[str, Any]:
+        """Mark the reported option as a shadow rather than a readback."""
+        return {
+            ATTR_VERIFIED: False,
+            ATTR_SHADOW_SOURCE: self.coordinator.data.get("shadow_origin"),
+        }
 
 
 class BarcoSourceSelect(BarcoEntity, SelectEntity):
@@ -46,8 +70,15 @@ class BarcoSourceSelect(BarcoEntity, SelectEntity):
     @property
     def options(self) -> list[str]:
         """Return the list of available sources."""
-        sources = self.coordinator.data.get("available_sources", [])
-        return sources if sources else ["Unknown"]
+        sources = self.coordinator.data.get("available_sources") or []
+        return list(sources)
+
+    @property
+    def available(self) -> bool:
+        """Return if entity is available."""
+        # An empty option list would make every selection fail validation, so
+        # report unavailable rather than offering a placeholder option.
+        return super().available and bool(self.options)
 
     async def async_select_option(self, option: str) -> None:
         """Select a new source with validation and error handling."""
@@ -70,7 +101,7 @@ class BarcoSourceSelect(BarcoEntity, SelectEntity):
         await safe_refresh(self.coordinator, method_name)
 
 
-class BarcoPresetSelect(BarcoEntity, SelectEntity):
+class BarcoPresetSelect(BarcoShadowedSelectMixin, BarcoEntity, SelectEntity):
     """Barco Pulse preset select entity."""
 
     _attr_translation_key = "preset"
@@ -83,9 +114,9 @@ class BarcoPresetSelect(BarcoEntity, SelectEntity):
 
     @property
     def current_option(self) -> str | None:
-        """Return the current selected preset."""
-        # There's no direct way to get the "active" preset, so we don't show selection
-        return None
+        """Return the last preset this integration activated."""
+        preset = self.coordinator.active_preset
+        return None if preset is None else format_preset_display(preset)
 
     @property
     def options(self) -> list[str]:
@@ -99,7 +130,7 @@ class BarcoPresetSelect(BarcoEntity, SelectEntity):
         """Return if entity is available."""
         # Only available when projector is powered on
         state = self.coordinator.data.get("state")
-        return state in (PowerState.ON, PowerState.READY)
+        return super().available and state in SELECTABLE_STATES
 
     async def async_select_option(self, option: str) -> None:
         """Select and activate a preset with validation and error handling."""
@@ -119,11 +150,14 @@ class BarcoPresetSelect(BarcoEntity, SelectEntity):
         # Execute preset activation
         await self.coordinator.device.activate_preset(preset_num)
 
+        # The projector cannot report which preset is active, so remember it
+        self.coordinator.note_preset_activated(preset_num)
+
         # Request refresh
         await safe_refresh(self.coordinator, "activate_preset")
 
 
-class BarcoProfileSelect(BarcoEntity, SelectEntity):
+class BarcoProfileSelect(BarcoShadowedSelectMixin, BarcoEntity, SelectEntity):
     """Barco Pulse profile select entity."""
 
     _attr_translation_key = "profile"
@@ -136,27 +170,24 @@ class BarcoProfileSelect(BarcoEntity, SelectEntity):
 
     @property
     def current_option(self) -> str | None:
-        """Return the current selected profile."""
-        # There's no direct way to get the "active" profile, so we don't show selection
-        return None
+        """Return the last profile this integration activated."""
+        profile = self.coordinator.active_profile
+        # Never report a profile that is no longer offered - it would fail
+        # validation on the way back in.
+        return profile if profile in self.options else None
 
     @property
     def options(self) -> list[str]:
         """Return the list of available profiles."""
-        profiles = self.coordinator.data.get("profiles", [])
-
-        # If no profiles exist, show message
-        if not profiles:
-            return ["No profiles configured"]
-
-        return profiles
+        profiles = self.coordinator.data.get("profiles") or []
+        return list(profiles)
 
     @property
     def available(self) -> bool:
         """Return if entity is available."""
-        # Only available when projector is powered on
+        # Only available when powered on and there is something to select
         state = self.coordinator.data.get("state")
-        return state in (PowerState.ON, PowerState.READY)
+        return super().available and state in SELECTABLE_STATES and bool(self.options)
 
     async def async_select_option(self, option: str) -> None:
         """Select and activate a profile with validation and error handling."""
@@ -173,6 +204,9 @@ class BarcoProfileSelect(BarcoEntity, SelectEntity):
 
         # Execute profile activation
         await self.coordinator.device.activate_profile(option)
+
+        # The projector cannot report which profile is active, so remember it
+        self.coordinator.note_profile_activated(option)
 
         # Request refresh
         await safe_refresh(self.coordinator, "activate_profile")

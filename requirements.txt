@@ -2,3 +2,10 @@ colorlog==6.10.1
 homeassistant==2025.10.3
 pip>=21.3.1
 ruff==0.14.3
+
+# Home Assistant pins aiodns==3.5.0, which declares `pycares>=4.9.0` with no
+# upper bound. pycares 5.0.0 removed `ares_query_a_result`, which aiodns 3.5.0
+# references at import time, so an unconstrained install resolves pycares 5.x
+# and every `import aiohttp` fails with AttributeError.
+# Remove this once Home Assistant moves to aiodns 4.x, which requires pycares 5.
+pycares<5

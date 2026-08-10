@@ -1,0 +1,4 @@
+-r requirements.txt
+# Pinned to the release that ships homeassistant 2025.10.3, matching
+# requirements.txt. Bump both together.
+pytest-homeassistant-custom-component==0.13.288

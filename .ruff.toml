@@ -64,9 +64,16 @@ max-statements = 60
     "SLF001",  # Allow accessing private members in tests
     "ARG001",  # Allow unused function arguments in tests (fixtures)
     "ANN001",  # Allow missing type annotations in tests
+    "ANN003",  # Allow untyped **kwargs in test helpers
+    "ANN201",  # Allow missing return type annotations in tests
+    "ANN202",  # Allow missing return type annotations on test helpers
+    "ASYNC110", # Allow polling loops in test doubles
     "PLC0415", # Allow imports not at top level in tests
     "TC002",   # Allow third-party imports without type-checking block in tests
     "PLR2004", # Allow magic values in tests
     "E501",    # Allow long lines in tests
     "TRY300",  # Allow return in try block in tests
+    "EM101",   # Allow literal messages when building test doubles' errors
+    "EM102",   # Allow f-string messages when building test doubles' errors
+    "TRY003",  # Exception message style is production-code hygiene
 ]

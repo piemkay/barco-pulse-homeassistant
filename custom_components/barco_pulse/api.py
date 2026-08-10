@@ -1,23 +1,31 @@
 """JSON-RPC API client for Barco Pulse projector."""
 
-# ruff: noqa: TRY003, EM101, EM102, TRY301
+# ruff: noqa: TRY003, EM101, EM102
 # Some exception messages include contextual host/port info for clarity
 
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import json
 import logging
 import time
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
-from .const import PRESET_ASSIGNMENT_TUPLE_SIZE
+from .const import (
+    PRESET_ASSIGNMENT_TUPLE_SIZE,
+    PROP_LASER_MAX_POWER,
+    PROP_LASER_MIN_POWER,
+)
 from .exceptions import (
     BarcoApiError,
     BarcoAuthError,
     BarcoConnectionError,
     BarcoStateError,
 )
+
+if TYPE_CHECKING:
+    from collections.abc import Callable, Iterable
 
 _LOGGER = logging.getLogger(__name__)
 
@@ -29,8 +37,18 @@ ERROR_METHOD_NOT_AVAILABLE = -32000  # Method/interface not available in current
 # Rate limiting and buffer constants
 MIN_REQUEST_INTERVAL = 0.1  # Minimum seconds between requests (100ms)
 MAX_RESPONSE_SIZE = 1024 * 1024  # Maximum response size in bytes (1MB)
-MAX_READ_CHUNKS = 256  # Maximum read iterations to prevent infinite loops
 READ_CHUNK_SIZE = 4096  # Bytes to read per chunk
+
+# Consecutive request timeouts tolerated before the connection is torn down and
+# rebuilt. A single slow reply should not cost us our property subscriptions,
+# but a wedged socket has to be recovered from.
+MAX_CONSECUTIVE_TIMEOUTS = 3
+
+# Incoming JSON-RPC notification methods
+NOTIFY_PROPERTY_CHANGED = "property.changed"
+NOTIFY_SIGNAL_CALLBACK = "signal.callback"
+
+_DECODER = json.JSONDecoder()
 
 
 class BarcoDevice:
@@ -58,7 +76,8 @@ class BarcoDevice:
         self.auth_code = auth_code
         self.timeout = timeout
 
-        self._lock = asyncio.Lock()
+        self._write_lock = asyncio.Lock()
+        self._connect_lock = asyncio.Lock()
         self._reader: asyncio.StreamReader | None = None
         self._writer: asyncio.StreamWriter | None = None
         self._connected = False
@@ -67,8 +86,76 @@ class BarcoDevice:
         self._last_request_time = 0.0  # For rate limiting
         self._min_request_interval = MIN_REQUEST_INTERVAL
 
+        # Multiplexed transport state. The projector pushes property.changed
+        # notifications on the same socket that carries request/response
+        # traffic, so a single background reader owns the socket and hands
+        # replies to whoever is waiting for them.
+        self._reader_task: asyncio.Task[None] | None = None
+        self._pending: dict[int, asyncio.Future[Any]] = {}
+        self._buffer = b""
+        self._consecutive_timeouts = 0
+        # Set while the connection is being brought up. Authentication and
+        # subscription restore send requests from inside that window, and they
+        # must use the half-built connection rather than trying to rebuild it.
+        self._connecting = False
+
+        # Properties we want the projector to push. Kept so that a reconnect
+        # can restore them without the coordinator having to notice.
+        self._subscriptions: set[str] = set()
+        self._property_callbacks: list[Callable[[dict[str, Any]], None]] = []
+        self._disconnect_callbacks: list[Callable[[], None]] = []
+
+    @property
+    def connected(self) -> bool:
+        """Return True while the socket is up and the reader is running."""
+        return self._connected
+
+    @property
+    def subscriptions(self) -> frozenset[str]:
+        """Return the set of currently subscribed property names."""
+        return frozenset(self._subscriptions)
+
+    def add_property_listener(
+        self, callback: Callable[[dict[str, Any]], None]
+    ) -> Callable[[], None]:
+        """
+        Register a callback for pushed property changes.
+
+        The callback receives a mapping of property name to new value and is
+        invoked from the event loop. Returns a function that removes it again.
+        """
+        self._property_callbacks.append(callback)
+
+        def _remove() -> None:
+            with contextlib.suppress(ValueError):
+                self._property_callbacks.remove(callback)
+
+        return _remove
+
+    def add_disconnect_listener(
+        self, callback: Callable[[], None]
+    ) -> Callable[[], None]:
+        """
+        Register a callback fired when the socket drops.
+
+        Lets consumers know that pushed updates have stopped arriving and that
+        polled data is now the only source of truth. Returns a remover.
+        """
+        self._disconnect_callbacks.append(callback)
+
+        def _remove() -> None:
+            with contextlib.suppress(ValueError):
+                self._disconnect_callbacks.remove(callback)
+
+        return _remove
+
     async def connect(self) -> None:
         """Establish connection to Barco Pulse device."""
+        async with self._connect_lock:
+            await self._connect_locked()
+
+    async def _connect_locked(self) -> None:
+        """Establish the connection; caller must hold the connect lock."""
         if self._connected and self._reader and self._writer:
             return
 
@@ -77,65 +164,103 @@ class BarcoDevice:
                 asyncio.open_connection(self.host, self.port),
                 timeout=self.timeout,
             )
-
-            # Mark as connected BEFORE authentication attempt
-            # This ensures proper cleanup if auth fails
-            self._connected = True
-
-            # Authenticate if PIN provided
-            # Wrapped in try/except to ensure cleanup on auth failure
-            if self.auth_code:
-                try:
-                    await self.authenticate(self.auth_code)
-                except Exception:
-                    # Auth failed after connection opened - must cleanup
-                    await self.disconnect()
-                    raise
-
-            _LOGGER.debug("Connected to %s:%s", self.host, self.port)
-
         except TimeoutError as err:
-            # Ensure we clean up partial connection state
-            self._connected = False
-            self._reader = None
-            self._writer = None
+            self._reset_connection_state()
             raise BarcoConnectionError(
                 f"Connection to {self.host}:{self.port} timed out"
             ) from err
         except OSError as err:
-            # Ensure we clean up partial connection state
-            self._connected = False
-            self._reader = None
-            self._writer = None
+            self._reset_connection_state()
             raise BarcoConnectionError(
                 f"Failed to connect to {self.host}:{self.port}: {err}"
             ) from err
 
+        # Mark as connected BEFORE authenticating so that the request path
+        # below does not try to reconnect recursively.
+        self._connected = True
+        self._buffer = b""
+        self._consecutive_timeouts = 0
+        self._reader_task = asyncio.create_task(
+            self._read_loop(), name=f"barco_pulse_reader_{self.host}"
+        )
+
+        self._connecting = True
+        try:
+            if self.auth_code:
+                await self.authenticate(self.auth_code)
+            # Restore any subscriptions the previous connection had.
+            if self._subscriptions:
+                await self._restore_subscriptions()
+        except Exception:
+            self._connecting = False
+            await self._disconnect_locked()
+            raise
+        finally:
+            self._connecting = False
+
+        _LOGGER.debug("Connected to %s:%s", self.host, self.port)
+
+    def _reset_connection_state(self) -> None:
+        """Clear socket references without touching the reader task."""
+        self._connected = False
+        self._reader = None
+        self._writer = None
+        self._buffer = b""
+
     async def disconnect(self) -> None:
-        """Close the TCP connection."""
-        if self._writer:
-            try:
-                self._writer.close()
-                await self._writer.wait_closed()
-            except (ConnectionError, OSError) as err:
-                _LOGGER.debug("Error closing connection: %s", err)
-            finally:
-                self._writer = None
-                self._reader = None
-                self._connected = False
-                _LOGGER.debug("Disconnected from %s:%s", self.host, self.port)
+        """Close the TCP connection and stop the background reader."""
+        async with self._connect_lock:
+            await self._disconnect_locked()
+
+    def _needs_connect(self) -> bool:
+        """Return True if the link is missing, closing or has a dead reader."""
+        if not self._connected or self._writer is None:
+            return True
+        if self._writer.is_closing():
+            return True
+        return self._reader_task is not None and self._reader_task.done()
 
     async def _ensure_connected(self) -> None:
-        """Ensure connection is active, reconnect if needed."""
-        # Check if writer is closing (connection dropped)
-        if self._writer and self._writer.is_closing():
-            _LOGGER.warning("Connection closed, reconnecting...")
-            # Properly clean up stale connection before reconnecting
-            await self.disconnect()
+        """
+        Ensure the connection is active, reconnecting if needed.
 
-        # Reconnect if not connected
-        if not self._connected:
-            await self.connect()
+        Requests sent while the connection is still being set up - the
+        authentication handshake and the subscription restore - use it as-is:
+        trying to rebuild it from in there would deadlock on the connect lock.
+        """
+        if self._connecting or not self._needs_connect():
+            return
+
+        async with self._connect_lock:
+            # Another task may have rebuilt the connection while we waited.
+            if not self._needs_connect():
+                return
+
+            if self._writer is not None or self._reader_task is not None:
+                _LOGGER.warning("Connection to %s lost, reconnecting", self.host)
+                await self._disconnect_locked()
+
+            await self._connect_locked()
+
+    async def _disconnect_locked(self) -> None:
+        """Tear down the connection; caller must hold the connect lock."""
+        reader_task = self._reader_task
+        self._reader_task = None
+        writer = self._writer
+
+        self._reset_connection_state()
+
+        if reader_task and reader_task is not asyncio.current_task():
+            reader_task.cancel()
+            with contextlib.suppress(asyncio.CancelledError):
+                await reader_task
+
+        if writer:
+            with contextlib.suppress(ConnectionError, OSError):
+                writer.close()
+                await writer.wait_closed()
+
+        self._fail_pending(BarcoConnectionError("Connection closed"))
 
     def _build_jsonrpc_request(
         self,
@@ -190,83 +315,179 @@ class BarcoDevice:
             f"{json_payload}"
         )
 
-    async def _read_json_response(self) -> dict[str, Any]:
+    async def _read_loop(self) -> None:
         """
-        Read JSON response from the projector.
+        Consume the socket, framing and dispatching every inbound message.
 
-        The Barco Pulse protocol returns raw JSON without HTTP headers.
-
-        Returns:
-            Parsed JSON response
-
-        Raises:
-            BarcoConnectionError: If connection lost or timeout
-            BarcoApiError: If JSON parsing fails
-
+        Owning the reader in one place is what makes subscriptions possible:
+        the projector interleaves ``property.changed`` notifications with
+        replies, so nothing else may read from the socket directly.
         """
-        if not self._reader:
-            raise BarcoConnectionError("Not connected")
+        reader = self._reader
+        error: Exception = BarcoConnectionError("Connection closed by projector")
 
-        buffer = b""
-        chunk_count = 0
-
-        # Apply overall timeout to the entire read operation
         try:
-            while chunk_count < MAX_READ_CHUNKS:
-                chunk_count += 1
-
-                chunk = await self._reader.read(READ_CHUNK_SIZE)
-
+            while reader is not None:
+                chunk = await reader.read(READ_CHUNK_SIZE)
                 if not chunk:
-                    raise BarcoConnectionError("Connection closed by projector")
+                    break
 
-                buffer += chunk
+                self._buffer += chunk
 
-                # Prevent unbounded buffer growth
-                if len(buffer) > MAX_RESPONSE_SIZE:
-                    raise BarcoApiError(
+                if len(self._buffer) > MAX_RESPONSE_SIZE:
+                    # A buffer this large means we have lost framing; there is
+                    # no way to resynchronise, so drop the connection.
+                    error = BarcoApiError(
                         -1, f"Response too large (>{MAX_RESPONSE_SIZE} bytes)"
                     )
+                    break
 
-                # Try to parse as JSON
-                try:
-                    response = json.loads(buffer.decode("utf-8"))
-                except json.JSONDecodeError:
-                    # Need more data - check if we've received a complete message
-                    # by looking for closing brace
-                    decoded = buffer.decode("utf-8", errors="ignore")
-                    if decoded.count("{") > 0 and decoded.count("{") == decoded.count(
-                        "}"
-                    ):
-                        # We have balanced braces but invalid JSON - likely malformed
-                        _LOGGER.warning(
-                            "Received malformed JSON response: %s", decoded[:200]
-                        )
-                        raise BarcoApiError(-1, "Malformed JSON response") from None
-                    continue
-                else:
-                    _LOGGER.debug(
-                        "Successfully parsed response after %d chunks", chunk_count
-                    )
-                    return response
+                for message in self._extract_messages():
+                    self._dispatch_message(message)
+        except asyncio.CancelledError:
+            raise
+        except (ConnectionError, OSError) as err:
+            error = BarcoConnectionError(f"Connection lost: {err}")
+        except Exception as err:  # noqa: BLE001
+            _LOGGER.debug("Reader loop failed", exc_info=True)
+            error = BarcoConnectionError(f"Reader loop failed: {err}")
 
-            # If we exit the loop, we've hit max chunks
-            raise BarcoApiError(-1, f"Too many read attempts (>{MAX_READ_CHUNKS})")
+        self._connected = False
+        self._fail_pending(error)
+        self._notify_disconnected()
 
-        except UnicodeDecodeError as err:
-            raise BarcoApiError(-1, f"Invalid response encoding: {err}") from err
+    def _extract_messages(self) -> list[dict[str, Any]]:
+        """
+        Pull every complete JSON object out of the receive buffer.
 
-    def _parse_jsonrpc_response(
-        self,
-        response: dict[str, Any],
-        expected_id: int | None = None,
-    ) -> Any:
+        The projector may coalesce several messages into one TCP segment or
+        split a single message across segments, so messages are decoded one at
+        a time and any trailing partial message is left in the buffer.
+        """
+        messages: list[dict[str, Any]] = []
+
+        while self._buffer:
+            try:
+                text = self._buffer.decode("utf-8")
+            except UnicodeDecodeError:
+                # A multi-byte character straddles the chunk boundary; wait for
+                # the rest rather than guessing.
+                break
+
+            stripped = text.lstrip()
+            if not stripped:
+                self._buffer = b""
+                break
+
+            # Responses normally arrive as bare JSON, but tolerate an HTTP
+            # header block in front of the payload.
+            if stripped.startswith("HTTP/"):
+                separator = stripped.find("\r\n\r\n")
+                if separator == -1:
+                    break
+                stripped = stripped[separator + 4 :]
+
+            try:
+                message, end = _DECODER.raw_decode(stripped)
+            except json.JSONDecodeError:
+                # Incomplete message: keep what we have and wait for more. An
+                # unparseable prefix would wedge us here, but the buffer size
+                # guard in the read loop bounds that.
+                break
+
+            self._buffer = stripped[end:].encode("utf-8")
+
+            if isinstance(message, dict):
+                messages.append(message)
+            else:
+                _LOGGER.debug("Ignoring non-object JSON-RPC message: %r", message)
+
+        return messages
+
+    def _dispatch_message(self, message: dict[str, Any]) -> None:
+        """Route one inbound message to a waiting request or to listeners."""
+        message_id = message.get("id")
+
+        if message_id is not None:
+            future = self._pending.pop(message_id, None)
+            if future is None:
+                _LOGGER.debug("Ignoring reply for unknown request id %s", message_id)
+                return
+            if future.done():
+                return
+            try:
+                future.set_result(self._parse_jsonrpc_response(message))
+            except (BarcoApiError, BarcoStateError) as err:
+                future.set_exception(err)
+            return
+
+        method = message.get("method")
+        if method == NOTIFY_PROPERTY_CHANGED:
+            changes = self._parse_property_changed(message.get("params"))
+            if changes:
+                self._notify_property_changes(changes)
+        elif method == NOTIFY_SIGNAL_CALLBACK:
+            _LOGGER.debug("Received signal notification: %s", message.get("params"))
+        else:
+            _LOGGER.debug("Ignoring unsolicited message: %s", message)
+
+    @staticmethod
+    def _parse_property_changed(params: Any) -> dict[str, Any]:
+        """
+        Flatten a ``property.changed`` payload into a name -> value mapping.
+
+        The API sends ``{"property": [{"name": value}, ...]}``.
+        """
+        changes: dict[str, Any] = {}
+
+        if not isinstance(params, dict):
+            return changes
+
+        entries = params.get("property")
+        if isinstance(entries, dict):
+            entries = [entries]
+        if not isinstance(entries, list):
+            return changes
+
+        for entry in entries:
+            if isinstance(entry, dict):
+                changes.update(entry)
+
+        return changes
+
+    def _notify_property_changes(self, changes: dict[str, Any]) -> None:
+        """Invoke every property listener, isolating listener failures."""
+        _LOGGER.debug("Property changed: %s", changes)
+        for callback in list(self._property_callbacks):
+            try:
+                callback(changes)
+            except Exception:
+                _LOGGER.exception("Property listener raised")
+
+    def _notify_disconnected(self) -> None:
+        """Invoke every disconnect listener, isolating listener failures."""
+        for callback in list(self._disconnect_callbacks):
+            try:
+                callback()
+            except Exception:
+                _LOGGER.exception("Disconnect listener raised")
+
+    def _fail_pending(self, error: Exception) -> None:
+        """Fail every in-flight request, e.g. because the socket went away."""
+        pending, self._pending = self._pending, {}
+        for future in pending.values():
+            if not future.done():
+                future.set_exception(error)
+
+    def _parse_jsonrpc_response(self, response: dict[str, Any]) -> Any:
         """
         Parse and validate JSON-RPC response.
 
+        Request/response correlation is handled by the reader loop, which only
+        calls this for a message whose id matched a pending request.
+
         Args:
             response: JSON-RPC response dictionary
-            expected_id: Expected request ID for validation
 
         Returns:
             Result value from response
@@ -276,15 +497,6 @@ class BarcoDevice:
             BarcoStateError: If error code indicates state dependency
 
         """
-        # Validate response ID if expected
-        if expected_id is not None:
-            response_id = response.get("id")
-            if response_id != expected_id:
-                raise BarcoApiError(
-                    -1,
-                    f"Response ID mismatch: expected {expected_id}, got {response_id}",
-                )
-
         # Check for error
         if "error" in response:
             error = response["error"]
@@ -312,26 +524,17 @@ class BarcoDevice:
         # Return result
         return response.get("result")
 
-    async def _cleanup_connection(self) -> None:
-        """Clean up broken connection and reset state."""
-        writer = self._writer
-        self._connected = False
-        self._reader = None
-        self._writer = None
-        if writer:
-            try:
-                writer.close()
-                await writer.wait_closed()
-            except (ConnectionError, OSError):
-                pass
-
     async def _send_request(
         self,
         method: str,
         params: Any = None,
     ) -> Any:
         """
-        Send JSON-RPC request and return result.
+        Send JSON-RPC request and await its result.
+
+        The reply is delivered by the background reader loop, so several
+        requests may be in flight at once and pushed notifications arriving in
+        between are handled without disturbing correlation.
 
         Args:
             method: JSON-RPC method name
@@ -346,7 +549,12 @@ class BarcoDevice:
             BarcoStateError: If property not available in current state
 
         """
-        async with self._lock:
+        await self._ensure_connected()
+
+        loop = asyncio.get_running_loop()
+        future: asyncio.Future[Any] = loop.create_future()
+
+        async with self._write_lock:
             # Enforce minimum interval between all requests
             elapsed = time.time() - self._last_request_time
             if elapsed < self._min_request_interval:
@@ -356,8 +564,9 @@ class BarcoDevice:
 
             self._last_request_time = time.time()
 
-            # Ensure connection is active
-            await self._ensure_connected()
+            writer = self._writer
+            if writer is None or not self._connected:
+                raise BarcoConnectionError("Not connected")
 
             # Generate request ID (reset on overflow to prevent issues)
             self._request_id += 1
@@ -365,46 +574,41 @@ class BarcoDevice:
                 self._request_id = 1
             request_id = self._request_id
 
-            # Build JSON-RPC request
             jsonrpc_request = self._build_jsonrpc_request(method, params, request_id)
             json_payload = json.dumps(jsonrpc_request)
-
-            # Build HTTP request
             http_request = self._build_http_request(json_payload)
 
             _LOGGER.debug("Sending request: %s", json_payload)
 
-            # Send request and read response with overall timeout
+            self._pending[request_id] = future
             try:
-                if not self._writer:
-                    raise BarcoConnectionError("Not connected")
-
-                # Wrap both send and receive in a single timeout
-                async def _send_and_receive() -> dict[str, Any]:
-                    self._writer.write(http_request.encode("utf-8"))  # type: ignore[union-attr]
-                    await self._writer.drain()  # type: ignore[union-attr]
-                    return await self._read_json_response()
-
-                response = await asyncio.wait_for(
-                    _send_and_receive(),
-                    timeout=self.timeout,
-                )
-                _LOGGER.debug("Received response: %s", response)
-
-            except TimeoutError as err:
-                await self._cleanup_connection()
-                raise BarcoConnectionError(
-                    f"Request timeout after {self.timeout}s"
-                ) from err
+                writer.write(http_request.encode("utf-8"))
+                await writer.drain()
             except (ConnectionError, OSError) as err:
-                await self._cleanup_connection()
+                self._pending.pop(request_id, None)
+                await self.disconnect()
                 raise BarcoConnectionError(f"Failed to send request: {err}") from err
-            except BarcoConnectionError:
-                await self._cleanup_connection()
-                raise
 
-            # Parse and return result
-            return self._parse_jsonrpc_response(response, request_id)
+        try:
+            result = await asyncio.wait_for(future, timeout=self.timeout)
+        except TimeoutError as err:
+            self._pending.pop(request_id, None)
+            self._consecutive_timeouts += 1
+            if self._consecutive_timeouts >= MAX_CONSECUTIVE_TIMEOUTS:
+                # The socket looks wedged rather than merely slow; rebuild it
+                # so that subscriptions get re-established.
+                _LOGGER.warning(
+                    "Dropping connection to %s after %d consecutive timeouts",
+                    self.host,
+                    self._consecutive_timeouts,
+                )
+                self._consecutive_timeouts = 0
+                await self.disconnect()
+            msg = f"Request timeout after {self.timeout}s"
+            raise BarcoConnectionError(msg) from err
+
+        self._consecutive_timeouts = 0
+        return result
 
     async def authenticate(self, code: str) -> bool:
         """
@@ -494,6 +698,224 @@ class BarcoDevice:
             "property.set", {"property": property_name, "value": value}
         )
 
+    async def _subscribe_properties(self, property_names: list[str]) -> None:
+        """Send property.subscribe without touching subscription bookkeeping."""
+        await self._send_request("property.subscribe", {"property": property_names})
+
+    async def _restore_subscriptions(self) -> None:
+        """
+        Re-establish subscriptions on a rebuilt connection.
+
+        Done one at a time and tolerantly: the projector may have dropped to
+        standby since the previous connection, and the objects behind some of
+        those properties no longer exist. A batched restore would fail as a
+        whole and take the new connection down with it.
+        """
+        for name in sorted(self._subscriptions):
+            try:
+                await self._subscribe_properties([name])
+            except (BarcoStateError, BarcoApiError) as err:
+                _LOGGER.debug("Not restoring subscription to %s: %s", name, err)
+                self._subscriptions.discard(name)
+
+    async def subscribe_available_properties(
+        self, property_names: Iterable[str]
+    ) -> set[str]:
+        """
+        Subscribe to whichever of these properties the projector exposes.
+
+        Subscribes one property at a time, because ``property.subscribe`` is
+        all-or-nothing: one name the projector does not currently expose fails
+        the whole batch. Properties under objects that only exist while the
+        projector is powered up are therefore skipped in standby, and can be
+        picked up on a later call.
+
+        Args:
+            property_names: Property names to try to observe
+
+        Returns:
+            The names that are now subscribed
+
+        Raises:
+            BarcoConnectionError: If the connection fails
+
+        """
+        subscribed: set[str] = set()
+
+        for name in sorted(set(property_names)):
+            if name in self._subscriptions:
+                subscribed.add(name)
+                continue
+            try:
+                await self._subscribe_properties([name])
+            except (BarcoStateError, BarcoApiError) as err:
+                _LOGGER.debug("Cannot subscribe to %s right now: %s", name, err)
+                continue
+            self._subscriptions.add(name)
+            subscribed.add(name)
+
+        if subscribed:
+            _LOGGER.debug("Subscribed to %s", sorted(subscribed))
+
+        return subscribed
+
+    async def subscribe_properties(self, property_names: Iterable[str]) -> None:
+        """
+        Ask the projector to push changes for the given properties.
+
+        Subscribing does not deliver the current value - callers still need one
+        ``property.get`` to prime their state. The names are remembered so that
+        a reconnect restores the subscription automatically.
+
+        Args:
+            property_names: Property names to observe
+
+        Raises:
+            BarcoConnectionError: If connection fails
+            BarcoApiError: If the projector rejects the subscription
+
+        """
+        names = sorted(set(property_names) - self._subscriptions)
+        if not names:
+            return
+
+        await self._subscribe_properties(names)
+        self._subscriptions.update(names)
+        _LOGGER.debug("Subscribed to %s", names)
+
+    async def unsubscribe_properties(self, property_names: Iterable[str]) -> None:
+        """
+        Stop receiving pushed changes for the given properties.
+
+        Args:
+            property_names: Property names to stop observing
+
+        """
+        names = sorted(set(property_names) & self._subscriptions)
+        if not names:
+            return
+
+        try:
+            await self._send_request("property.unsubscribe", {"property": names})
+        finally:
+            # Forget them either way: on a failure the socket is going down,
+            # and the subscription dies with it.
+            self._subscriptions.difference_update(names)
+
+    async def get_target_state(self) -> str | None:
+        """
+        Get the state the projector is transitioning into.
+
+        This is what disambiguates a ``ready`` reading: ``ready`` on the way up
+        reports a target of ``on``, ``ready`` on the way down reports
+        ``standby``.
+
+        Returns:
+            Target state, or None if the projector does not expose it
+
+        """
+        try:
+            result = await self.get_property("system.targetstate")
+        except BarcoStateError:
+            _LOGGER.debug("system.targetstate not available in current state")
+            return None
+        return str(result) if result else None
+
+    async def get_ready_timeout(self) -> tuple[float | None, float | None, bool]:
+        """
+        Get the ready-state timeout countdown.
+
+        While the projector sits in ``ready`` on its way down to standby, this
+        is a live, per-device countdown to standby - far better than a measured
+        constant.
+
+        Returns:
+            Tuple of (remaining seconds, configured duration, enabled)
+
+        """
+        results = await self.get_properties(
+            [
+                "system.ready.timeout.remaining",
+                "system.ready.timeout.duration",
+                "system.ready.timeout.enable",
+            ]
+        )
+
+        def _as_float(value: Any) -> float | None:
+            try:
+                return float(value) if value is not None else None
+            except (TypeError, ValueError):
+                return None
+
+        remaining = _as_float(results.get("system.ready.timeout.remaining"))
+        duration = _as_float(results.get("system.ready.timeout.duration"))
+        enabled = bool(results.get("system.ready.timeout.enable", True))
+
+        return remaining, duration, enabled
+
+    @staticmethod
+    def object_name(display_name: str) -> str:
+        """
+        Convert an API display name into its object name.
+
+        The Pulse API addresses sources and connectors by a lowercased,
+        space-free form of their display name: ``DisplayPort 1`` becomes
+        ``displayport1``.
+
+        Args:
+            display_name: Name as returned by image.source.list etc.
+
+        Returns:
+            Object name usable in property and method paths
+
+        """
+        return display_name.replace(" ", "").replace("-", "").lower()
+
+    async def list_source_connectors(self, source: str) -> list[str]:
+        """
+        List the connector display names feeding a source.
+
+        Args:
+            source: Source display name (e.g. "DisplayPort 1")
+
+        Returns:
+            List of connector display names
+
+        """
+        method = f"image.source.{self.object_name(source)}.listconnectors"
+        result = await self._send_request(method)
+
+        if not isinstance(result, list):
+            return []
+
+        connectors: list[str] = []
+        for entry in result:
+            # Entries are objects with a "name" plus grid position, but older
+            # firmware has been seen returning bare strings.
+            if isinstance(entry, dict):
+                name = entry.get("name")
+                if isinstance(name, str):
+                    connectors.append(name)
+            elif isinstance(entry, str):
+                connectors.append(entry)
+
+        return connectors
+
+    async def get_detected_signal(self, connector: str) -> Any:
+        """
+        Get the detected signal descriptor for a connector.
+
+        Args:
+            connector: Connector display name (e.g. "DisplayPort 1")
+
+        Returns:
+            Signal descriptor, or None when no signal is detected
+
+        """
+        return await self.get_property(
+            f"image.connector.{self.object_name(connector)}.detectedsignal"
+        )
+
     async def get_source(self) -> str:
         """
         Get current input source.
@@ -554,8 +976,8 @@ class BarcoDevice:
             Tuple of (min_power, max_power)
 
         """
-        min_power = await self.get_property("illumination.sources.laser.minpower")
-        max_power = await self.get_property("illumination.sources.laser.maxpower")
+        min_power = await self.get_property(PROP_LASER_MIN_POWER)
+        max_power = await self.get_property(PROP_LASER_MAX_POWER)
         return (float(min_power), float(max_power))
 
     async def get_brightness(self) -> float:
