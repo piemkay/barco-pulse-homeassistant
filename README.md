@@ -9,6 +9,11 @@ A custom Home Assistant integration for controlling Barco Pulse projectors.
 - **Illumination Control**: Adjust laser power settings
 - **Picture Settings**: Control brightness, contrast, and other picture parameters
 - **Status Monitoring**: Monitor projector state, temperature, and runtime hours
+- **Unambiguous Phase**: An `off / warming / on / cooling / error` phase plus a
+  remaining-time countdown, so automations can tell a projector that is warming
+  up from one that is minutes away from standby
+- **Push Updates**: Subscribes to projector property changes instead of waiting
+  for the next poll
 
 ## Installation
 
@@ -34,12 +39,38 @@ A custom Home Assistant integration for controlling Barco Pulse projectors.
 
 ## Supported Entities
 
-- **Binary Sensors**: Connection status, signal detection
-- **Sensors**: Power state, runtime hours, temperature
+- **Binary Sensors**: Power state, input signal lock
+- **Sensors**: Power state, phase, phase remaining, laser power, current source,
+  and diagnostics (serial number, model, firmware)
 - **Switches**: Power control
 - **Select**: Input source selection, preset activation, profile activation
 - **Number**: Illumination power, picture adjustments
 - **Remote**: Send remote control commands (compatible with Unfolded Circle Remote 3)
+
+### Phase vs. state
+
+`sensor.<name>_state` reports the projector's raw `system.state`, which uses
+`ready` for two different situations: a few seconds before `on` during a
+power-up, and several minutes before `standby` during a cooldown.
+`sensor.<name>_phase` resolves that ambiguity using the projector's
+`system.targetstate`, falling back to the previous state when the firmware does
+not report one. With nothing to go on it reports `cooling`, which is the safe
+reading — the alternative would declare a projector ready that is still on its
+way down.
+
+`sensor.<name>_phase_remaining` counts down the current transition in seconds.
+The cooling leg uses the projector's own `system.ready.timeout.remaining` where
+available, so no per-model constants are involved; the warm-up leg and the
+`deconditioning` window fall back to measured defaults.
+
+### Profile and preset values
+
+The Pulse API has no way to report which profile or preset is currently active —
+activating one just applies a bundle of settings. `select.<name>_profile` and
+`select.<name>_preset` therefore report the last value this integration
+activated, carrying `verified: false` in their attributes so consumers can tell
+a shadowed value from a real readback. The value is persisted across Home
+Assistant restarts and cleared whenever the projector reaches standby.
 
 ## Unfolded Circle Remote 3 Support
 
@@ -82,6 +113,19 @@ data:
 ## Compatibility
 
 This integration has only been tested with the Barco Hodr CS projector. It uses the Barco Pulse JSON-RPC API for communication.
+
+## Development
+
+```bash
+python3 -m pip install -r requirements-test.txt
+python3 -m pytest
+```
+
+Linting and formatting use [ruff](https://docs.astral.sh/ruff/):
+
+```bash
+./scripts/lint
+```
 
 ## Support
 

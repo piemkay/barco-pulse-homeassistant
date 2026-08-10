@@ -35,11 +35,27 @@
         "binary_sensor": {
             "power": {
                 "name": "Power"
+            },
+            "input_locked": {
+                "name": "Input Locked"
             }
         },
         "sensor": {
             "state": {
                 "name": "State"
+            },
+            "phase": {
+                "name": "Phase",
+                "state": {
+                    "off": "Off",
+                    "warming": "Warming up",
+                    "on": "On",
+                    "cooling": "Cooling down",
+                    "error": "Error"
+                }
+            },
+            "phase_remaining": {
+                "name": "Phase Remaining"
             },
             "serial_number": {
                 "name": "Serial Number"

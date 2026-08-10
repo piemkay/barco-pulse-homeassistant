@@ -51,7 +51,11 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
         raise ConfigEntryNotReady(f"Authentication failed for {host}:{port}") from err
 
     # Create coordinator
-    coordinator = BarcoDataUpdateCoordinator(hass, device)
+    coordinator = BarcoDataUpdateCoordinator(hass, device, config_entry=entry)
+
+    # Restore the shadowed profile/preset selection before the first refresh,
+    # which is where a power cycle would invalidate it again.
+    await coordinator.async_prepare()
 
     # Perform initial refresh
     try:
@@ -59,6 +63,10 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
     except Exception as err:
         await device.disconnect()
         raise ConfigEntryNotReady(f"Failed to fetch initial data: {err}") from err
+
+    # Ask the projector to push state changes. Falls back to polling if the
+    # firmware does not accept the subscription.
+    await coordinator.async_setup_push()
 
     # Store runtime data
     entry.runtime_data = BarcoRuntimeData(client=device, coordinator=coordinator)
@@ -85,6 +93,7 @@ async def async_unload_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
 
     # Disconnect device if unload successful
     if unload_ok:
+        await entry.runtime_data.coordinator.async_shutdown()
         try:
             await entry.runtime_data.client.disconnect()
         except (BarcoConnectionError, OSError) as err:

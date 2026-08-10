@@ -39,6 +39,7 @@ class BarcoBinarySensorEntityDescription(BinarySensorEntityDescription):
     """Describe Barco binary sensor entity."""
 
     value_fn: Callable[[dict[str, Any]], bool | None]
+    available_fn: Callable[[dict[str, Any]], bool] | None = None
 
 
 BINARY_SENSORS: tuple[BarcoBinarySensorEntityDescription, ...] = (
@@ -47,6 +48,17 @@ BINARY_SENSORS: tuple[BarcoBinarySensorEntityDescription, ...] = (
         translation_key="power",
         device_class=BinarySensorDeviceClass.POWER,
         value_fn=_is_power_on,
+    ),
+    BarcoBinarySensorEntityDescription(
+        # "on" is reached seconds after a power-on, long before the projector
+        # is displaying anything. This tells the two apart.
+        key="input_locked",
+        translation_key="input_locked",
+        device_class=BinarySensorDeviceClass.CONNECTIVITY,
+        value_fn=lambda data: data.get("input_locked"),
+        # Only the powered-up projector can report signal lock. While it is
+        # up but cannot answer, the value stays unknown rather than false.
+        available_fn=_is_power_on,
     ),
 )
 
@@ -70,6 +82,14 @@ class BarcoBinarySensor(BarcoEntity, BinarySensorEntity):
     def is_on(self) -> bool | None:
         """Return true if the binary sensor is on."""
         return self.entity_description.value_fn(self.coordinator.data)
+
+    @property
+    def available(self) -> bool:
+        """Return if entity is available."""
+        if not super().available:
+            return False
+        available_fn = self.entity_description.available_fn
+        return available_fn is None or available_fn(self.coordinator.data)
 
 
 async def async_setup_entry(

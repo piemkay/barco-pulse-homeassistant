@@ -63,6 +63,8 @@ class BarcoRemote(BarcoPowerMixin, BarcoEntity, RemoteEntity):
                 return
 
             await self.coordinator.device.activate_preset(preset_num)
+            # Keep the shadowed selection in step with what was activated
+            self.coordinator.note_preset_activated(preset_num)
 
         elif cmd.startswith("profile_"):
             # Extract profile name (e.g., "profile_Cinema" -> "Cinema")
@@ -71,6 +73,7 @@ class BarcoRemote(BarcoPowerMixin, BarcoEntity, RemoteEntity):
                 _LOGGER.warning("Empty profile name in command: %s", cmd)
                 return
             await self.coordinator.device.activate_profile(profile_name)
+            self.coordinator.note_profile_activated(profile_name)
 
         else:
             _LOGGER.warning("Unknown command format: %s", cmd)

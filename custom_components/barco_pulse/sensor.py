@@ -5,9 +5,15 @@ from __future__ import annotations
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any
 
-from homeassistant.components.sensor import SensorEntity, SensorEntityDescription
+from homeassistant.components.sensor import (
+    SensorDeviceClass,
+    SensorEntity,
+    SensorEntityDescription,
+)
+from homeassistant.const import UnitOfTime
 from homeassistant.helpers.entity import EntityCategory
 
+from .const import Phase
 from .entity import BarcoEntity
 
 if TYPE_CHECKING:
@@ -35,6 +41,24 @@ SENSORS: tuple[BarcoSensorEntityDescription, ...] = (
         translation_key="state",
         icon="mdi:power",
         value_fn=lambda data: data.get("state"),
+    ),
+    BarcoSensorEntityDescription(
+        # The raw state reports "ready" both on the way up and on the way
+        # down; this collapses it into an unambiguous phase.
+        key="phase",
+        translation_key="phase",
+        icon="mdi:progress-clock",
+        device_class=SensorDeviceClass.ENUM,
+        options=[phase.value for phase in Phase],
+        value_fn=lambda data: data.get("phase"),
+    ),
+    BarcoSensorEntityDescription(
+        key="phase_remaining",
+        translation_key="phase_remaining",
+        icon="mdi:timer-sand",
+        device_class=SensorDeviceClass.DURATION,
+        native_unit_of_measurement=UnitOfTime.SECONDS,
+        value_fn=lambda data: data.get("phase_remaining"),
     ),
     BarcoSensorEntityDescription(
         key="serial_number",
