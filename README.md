@@ -49,19 +49,45 @@ A custom Home Assistant integration for controlling Barco Pulse projectors.
 
 ### Phase vs. state
 
-`sensor.<name>_state` reports the projector's raw `system.state`, which uses
-`ready` for two different situations: a few seconds before `on` during a
-power-up, and several minutes before `standby` during a cooldown.
-`sensor.<name>_phase` resolves that ambiguity using the projector's
-`system.targetstate`, falling back to the previous state when the firmware does
-not report one. With nothing to go on it reports `cooling`, which is the safe
-reading — the alternative would declare a projector ready that is still on its
-way down.
+`sensor.<name>_state` reports the projector's raw `system.state`. That value is
+awkward to automate against for two reasons:
+
+- It uses `ready` for two opposite situations — seconds before `on` during a
+  power-up, and several minutes before `standby` during a cooldown.
+- It lags. On the measured HDR CS the projector stayed in `standby` for roughly
+  50 seconds after being told to power on before the state moved at all.
+
+`sensor.<name>_phase` reports `off / warming / on / cooling / error` instead. It
+is derived from `system.targetstate`, which names the *next* step rather than
+the final destination, so the direction of travel comes from comparing the two:
+
+```
+standby → ready → conditioning → on      (target runs one step ahead)
+```
+
+That makes a power-on or a shutdown visible as soon as it is ordered rather
+than once the state catches up. Where the target says nothing useful, the
+previous state is used, and failing that the phase reports `cooling` — the safe
+reading, since the alternative would declare a projector ready that is still on
+its way down.
 
 `sensor.<name>_phase_remaining` counts down the current transition in seconds.
-The cooling leg uses the projector's own `system.ready.timeout.remaining` where
-available, so no per-model constants are involved; the warm-up leg and the
-`deconditioning` window fall back to measured defaults.
+The cooling `ready` leg uses the projector's own
+`system.ready.timeout.remaining`, so no per-model constant is involved there;
+the other legs fall back to measured defaults.
+
+### Input signal lock
+
+`binary_sensor.<name>_input_locked` reports whether a signal is present on the
+connectors feeding the active source, read from
+`image.connector.<name>.detectedsignal`. `state == "on"` is reached seconds
+after a power-on, long before anything is displayed, so this is the signal to
+gate an input switch on rather than power alone.
+
+Note that the projector returns a fully populated signal descriptor whether or
+not anything is connected — with no signal it is all zeroes and empty strings,
+never absent. The entity uses the descriptor's `active` flag rather than
+treating "a value was returned" as a lock.
 
 ### Profile and preset values
 
